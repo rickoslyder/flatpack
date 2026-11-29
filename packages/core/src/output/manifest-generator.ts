@@ -26,6 +26,16 @@ export interface ManifestOptions {
 }
 
 /**
+ * Emitted part metadata for a chunked file
+ */
+export interface ChunkPartResult {
+  outputName: string;
+  wordCount: number;
+  outputSize: number;
+  partNumber: number;
+}
+
+/**
  * Result of processing a single file
  */
 export interface FileResult {
@@ -33,6 +43,7 @@ export interface FileResult {
   wordCount: number;
   outputSize: number;
   totalParts?: number;
+  chunkParts?: ChunkPartResult[];
   error?: string;
 }
 
@@ -49,13 +60,66 @@ export function generateManifest(
   const processedAt = options.endTime || new Date();
   const duration = Math.max(0, processedAt.getTime() - options.startTime.getTime());
 
-  for (const planned of plan.files) {
-    const result =
-      results?.get(planned.source.relativePath) ??
-      (planned.bundleId ? results?.get(planned.bundleId) : undefined);
+  // Record emitted bundle word counts keyed by lowercased bundle outputName so
+  // calculateManifestSummary counts each shared bundle output ONCE (never N×).
+  const bundleOutputWordCounts = new Map<string, number>();
+  const bundleById = new Map(plan.bundles.map((b) => [b.id, b]));
+  for (const bundle of plan.bundles) {
+    const bRes = results?.get(bundle.id);
+    if (bRes && bRes.success) {
+      bundleOutputWordCounts.set(bundle.outputName.toLowerCase(), bRes.wordCount);
+    }
+  }
 
-    const hasError = Boolean(result?.error) || result?.success === false;
-    const effectiveParts = result?.totalParts ?? planned.chunkCount;
+  for (const planned of plan.files) {
+    const directResult = results?.get(planned.source.relativePath);
+    const bundleResult = planned.bundleId ? results?.get(planned.bundleId) : undefined;
+
+    const hasError = directResult
+      ? Boolean(directResult.error) || directResult.success === false
+      : bundleResult
+      ? Boolean(bundleResult.error) || bundleResult.success === false
+      : false;
+
+    const errorMessage = directResult?.error ?? (hasError ? bundleResult?.error : undefined);
+    const warningsList =
+      planned.source.warnings.length > 0
+        ? planned.source.warnings.map((w) => w.message)
+        : undefined;
+
+    // Emit one manifest entry per actual chunk part when runtime chunking produced multiple files
+    if (!hasError && directResult?.chunkParts && directResult.chunkParts.length > 1) {
+      const totalParts = directResult.chunkParts.length;
+      for (const part of directResult.chunkParts) {
+        const chunkEntry: ManifestFileEntry = {
+          originalPath: planned.source.relativePath,
+          originalName: planned.source.name,
+          outputName: part.outputName,
+          action: "chunk",
+          wordCount: part.wordCount,
+          outputSize: part.outputSize,
+          partNumber: part.partNumber,
+          totalParts,
+        };
+        if (warningsList) {
+          chunkEntry.warnings = warningsList;
+        }
+        entries.push(chunkEntry);
+      }
+      continue;
+    }
+
+    const effectiveParts = directResult?.totalParts ?? planned.chunkCount;
+    const entryWordCount = hasError
+      ? 0
+      : planned.action === "merge"
+      ? (directResult?.wordCount ?? planned.source.wordCount)
+      : (directResult?.wordCount ?? planned.source.wordCount);
+    const entryOutputSize = hasError
+      ? 0
+      : planned.action === "merge"
+      ? (directResult?.outputSize ?? 0)
+      : (directResult?.outputSize ?? 0);
 
     const entry: ManifestFileEntry = {
       originalPath: planned.source.relativePath,
@@ -66,28 +130,28 @@ export function generateManifest(
         : effectiveParts && effectiveParts > 1 && planned.action !== "merge"
         ? "chunk"
         : planned.action,
-      wordCount: hasError ? 0 : (result?.wordCount ?? planned.source.wordCount),
-      outputSize: hasError ? 0 : (result?.outputSize ?? 0),
+      wordCount: entryWordCount,
+      outputSize: entryOutputSize,
     };
 
-    if (!hasError && effectiveParts && effectiveParts > 1) {
+    if (!hasError && effectiveParts && effectiveParts > 1 && planned.action !== "merge") {
       entry.totalParts = effectiveParts;
       entry.partNumber = 1;
     }
 
     if (planned.bundleId) {
-      const bundle = plan.bundles.find((b) => b.id === planned.bundleId);
+      const bundle = bundleById.get(planned.bundleId);
       if (bundle) {
         entry.mergedFrom = bundle.files.map((f) => f.source.relativePath);
       }
     }
 
-    if (planned.source.warnings.length > 0) {
-      entry.warnings = planned.source.warnings.map((w) => w.message);
+    if (warningsList) {
+      entry.warnings = warningsList;
     }
 
-    if (result?.error) {
-      entry.error = result.error;
+    if (errorMessage) {
+      entry.error = errorMessage;
     }
 
     entries.push(entry);
@@ -112,7 +176,7 @@ export function generateManifest(
     softWarningThreshold: config.softWarningThreshold,
   };
 
-  const summary = calculateManifestSummary(entries, duration);
+  const summary = calculateManifestSummary(entries, duration, bundleOutputWordCounts);
 
   return {
     version: MANIFEST_VERSION,
@@ -127,11 +191,15 @@ export function generateManifest(
 
 /**
  * Calculate manifest summary from entries.
- * Failed/skipped entries are counted under `failed` and NEVER inflate `totalOutputFiles`.
+ * - Failed/skipped entries are counted under `failed` and NEVER inflate `totalOutputFiles`.
+ * - Shared bundle output files are deduplicated so `totalWordCount` counts each emitted
+ *   bundle ONCE instead of multiplying by the number of constituent files.
+ * - Multi-part chunk entries sharing one `originalPath` count as 1 input file and N outputs.
  */
 function calculateManifestSummary(
   entries: ManifestFileEntry[],
-  duration: number
+  duration: number,
+  bundleOutputWordCounts?: ReadonlyMap<string, number>
 ): ManifestSummary {
   let totalInputFiles = 0;
   let totalOutputFiles = 0;
@@ -143,42 +211,79 @@ function calculateManifestSummary(
   let ocrd = 0;
   let failed = 0;
 
+  const seenInputs = new Set<string>();
   const outputNames = new Set<string>();
+  const countedBundleOutputs = new Set<string>();
+  const chunkEntryCounts = new Map<string, number>();
 
   for (const entry of entries) {
-    totalInputFiles++;
+    if (entry.action === "chunk" && !entry.error) {
+      chunkEntryCounts.set(
+        entry.originalPath,
+        (chunkEntryCounts.get(entry.originalPath) ?? 0) + 1
+      );
+    }
+  }
+
+  for (const entry of entries) {
+    const isNewInput = !seenInputs.has(entry.originalPath);
+    if (isNewInput) {
+      seenInputs.add(entry.originalPath);
+      totalInputFiles++;
+    }
 
     if (entry.action === "fail" || entry.action === "skip" || entry.error) {
-      failed++;
+      if (isNewInput) {
+        failed++;
+      }
       continue;
     }
 
-    totalWordCount += entry.wordCount;
-
     const lowerOutput = entry.outputName.toLowerCase();
-    if (!outputNames.has(lowerOutput)) {
+    const isNewOutput = !outputNames.has(lowerOutput);
+    if (isNewOutput) {
       outputNames.add(lowerOutput);
       totalOutputFiles++;
     }
 
+    if (entry.action === "merge") {
+      if (bundleOutputWordCounts && bundleOutputWordCounts.has(lowerOutput)) {
+        if (!countedBundleOutputs.has(lowerOutput)) {
+          countedBundleOutputs.add(lowerOutput);
+          totalWordCount += bundleOutputWordCounts.get(lowerOutput)!;
+        }
+      } else {
+        totalWordCount += entry.wordCount;
+      }
+    } else {
+      totalWordCount += entry.wordCount;
+    }
+
     switch (entry.action) {
       case "keep":
-        passedThrough++;
+        if (isNewInput) passedThrough++;
         break;
       case "convert":
-        converted++;
+        if (isNewInput) converted++;
         break;
       case "chunk":
-        chunked++;
-        if (entry.totalParts && entry.totalParts > 1) {
-          totalOutputFiles += entry.totalParts - 1;
+        if (isNewInput) {
+          chunked++;
+          // Only extrapolate totalParts - 1 when plan-only manifest emitted a single summary entry
+          if (
+            entry.totalParts &&
+            entry.totalParts > 1 &&
+            (chunkEntryCounts.get(entry.originalPath) ?? 0) === 1
+          ) {
+            totalOutputFiles += entry.totalParts - 1;
+          }
         }
         break;
       case "merge":
-        merged++;
+        if (isNewInput) merged++;
         break;
       case "ocr":
-        ocrd++;
+        if (isNewInput) ocrd++;
         break;
     }
   }

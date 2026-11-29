@@ -85,4 +85,53 @@ test("Phase 3 Hardening: useSessionStore enforces canonical SessionPhase and gen
   // Cancelled cannot jump directly to results
   assert.equal(useSessionStore.getState().setSessionPhase("results", g2), false);
   assert.equal(useSessionStore.getState().phase, "cancelled");
+
+  // Finding #3: Retry after cancel transitions cleanly cancelled -> processing -> results
+  assert.equal(useSessionStore.getState().setSessionPhase("processing", g2), true);
+  assert.equal(useSessionStore.getState().phase, "processing");
+  assert.equal(useSessionStore.getState().setSessionPhase("failed", g2), true);
+  assert.equal(useSessionStore.getState().phase, "failed");
+
+  // Failed cannot jump directly to results, but CAN retry -> processing -> results
+  assert.equal(useSessionStore.getState().setSessionPhase("results", g2), false);
+  assert.equal(useSessionStore.getState().setSessionPhase("processing", g2), true);
+  assert.equal(useSessionStore.getState().setSessionPhase("results", g2), true);
+  assert.equal(useSessionStore.getState().phase, "results");
+
+  // Results cannot jump back to processing directly
+  assert.equal(useSessionStore.getState().setSessionPhase("processing", g2), false);
+  assert.equal(useSessionStore.getState().phase, "results");
+});
+
+test("Cold-Review Finding #18: useProcessingStore blocks terminal-state mutations even without expectedGeneration", () => {
+  useProcessingStore.getState().reset();
+  useProcessingStore.getState().startProcessing();
+  useProcessingStore.getState().setPhase("processing", "Working");
+  useProcessingStore.getState().cancel();
+
+  assert.equal(useProcessingStore.getState().phase, "cancelled");
+  const cancelledMsg = useProcessingStore.getState().message;
+
+  // Same-phase setPhase on terminal state must NOT overwrite message
+  assert.equal(useProcessingStore.getState().setPhase("cancelled", "Overwritten!"), false);
+  assert.equal(useProcessingStore.getState().message, cancelledMsg);
+
+  // setFileStatus, addError, updateStats without expectedGeneration MUST be dropped in terminal state
+  useProcessingStore.getState().setFileStatus("late.md", {
+    name: "late.md",
+    action: "keep",
+    status: "complete",
+  });
+  assert.equal(useProcessingStore.getState().fileStatuses.size, 0);
+
+  useProcessingStore.getState().addError({
+    file: "late.md",
+    message: "late error",
+    code: "UNKNOWN",
+    recoverable: true,
+  });
+  assert.equal(useProcessingStore.getState().errors.length, 0);
+
+  useProcessingStore.getState().updateStats({ filesProcessed: 99 });
+  assert.equal(useProcessingStore.getState().stats.filesProcessed, 0);
 });

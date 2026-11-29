@@ -4,7 +4,7 @@
  */
 
 import type { AnalyzedFile, FlatpackConfig, NotebookTier, TierLimits } from "../types/index.js";
-import { TIER_LIMITS, WARNING_THRESHOLDS } from "../constants/index.js";
+import { PROCESSING_LIMITS, TIER_LIMITS, WARNING_THRESHOLDS } from "../constants/index.js";
 import { estimateChunkCount } from "../processors/index.js";
 
 /**
@@ -69,11 +69,26 @@ export function analyzeTierFit(
   const oversizedFiles: OversizedFile[] = [];
   let additionalSourcesFromChunking = 0;
 
+  const effectiveMaxWords = Math.min(
+    PROCESSING_LIMITS.CHUNK_THRESHOLD,
+    limits.maxWordsPerSource
+  );
+
   for (const file of processableFiles) {
     totalWordCount += file.wordCount;
 
-    if (file.wordCount > limits.maxWordsPerSource) {
-      const chunks = estimateChunkCount(file.wordCount, limits.maxWordsPerSource);
+    const exceedsWords = file.wordCount > effectiveMaxWords;
+    const exceedsChars =
+      file.tier === "passthrough" && file.size > PROCESSING_LIMITS.MAX_CHARS_PER_CHUNK;
+
+    if (exceedsWords || exceedsChars) {
+      const wordChunks = exceedsWords
+        ? estimateChunkCount(file.wordCount, effectiveMaxWords)
+        : 1;
+      const charChunks = exceedsChars
+        ? Math.max(2, Math.ceil(file.size / (PROCESSING_LIMITS.MAX_CHARS_PER_CHUNK * 0.9)))
+        : 1;
+      const chunks = Math.max(wordChunks, charChunks);
       oversizedFiles.push({
         path: file.relativePath,
         wordCount: file.wordCount,

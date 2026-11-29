@@ -8,6 +8,8 @@ export {
   truncateToUtf8Bytes,
   isWindowsReservedName,
   hasUnsafeControlChars,
+  isSafeInputRelativePath,
+  assertSafeInputRelativePath,
   isSafeRelativePath,
   assertSafeRelativePath,
   sanitizeOutputFilename,
@@ -24,13 +26,21 @@ export {
 } from "./path-utils.js";
 
 // ZIP safety utilities
-export type { ZipEntryMetadata, ZipInspectionResult } from "./zip-safety.js";
+export type {
+  ZipEntryMetadata,
+  ZipInspectionResult,
+  ZipStreamHelper,
+  StreamableZipEntry,
+} from "./zip-safety.js";
 export {
   DEFAULT_ZIP_SAFETY_LIMITS,
   isZipBuffer,
+  isOle2Buffer,
+  hasZipEocdSignature,
   assertSafeZipEntryPath,
   inspectZipArchive,
   assertSafeZipArchive,
+  readZipEntryTextBounded,
 } from "./zip-safety.js";
 
 // String utilities

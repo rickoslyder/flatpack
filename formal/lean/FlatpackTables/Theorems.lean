@@ -51,7 +51,7 @@ theorem allErrorActions_complete : ∀ x : ErrorAction, x ∈ allErrorActions :=
   intro x; cases x <;> decide
 
 -- ============================================================================
--- 2. Session Lifecycle State Machine Invariants (5 Theorems)
+-- 2. Session Lifecycle State Machine Invariants (7 Theorems)
 -- ============================================================================
 
 theorem session_active_terminal_disjoint :
@@ -72,12 +72,22 @@ theorem session_active_can_cancel_and_fail :
         sessionCanTransition p .cancelled = true ∧ sessionCanTransition p .failed = true := by
   intro p; cases p <;> decide
 
-theorem session_terminal_cannot_jump_to_processing_or_results :
-    ∀ s t : SessionPhase,
+theorem session_terminal_cannot_jump_to_results :
+    ∀ s : SessionPhase,
       s ∈ sessionTerminalPhases →
-        (t = .processing ∨ t = .results) →
-          sessionCanTransition s t = false := by
-  intro s t; cases s <;> cases t <;> decide
+        sessionCanTransition s .results = false := by
+  intro s; cases s <;> decide
+
+theorem session_results_cannot_jump_to_processing :
+    sessionCanTransition .results .processing = false := by
+  decide
+
+theorem session_retry_from_cancelled_and_failed :
+    sessionCanTransition .cancelled .processing = true ∧
+    sessionCanTransition .failed .processing = true ∧
+    sessionCanTransition .cancelled .preview = true ∧
+    sessionCanTransition .failed .preview = true := by
+  decide
 
 -- ============================================================================
 -- 3. Pipeline Stage DAG & Terminal Isolation Invariants (5 Theorems)
@@ -135,7 +145,8 @@ theorem chunker_and_filename_limits_sound :
     processingLimits.chunkOverlapWords < processingLimits.minChunkWords ∧
     processingLimits.minChunkWords < processingLimits.chunkThreshold ∧
     processingLimits.maxFilenameBytes = 255 ∧
-    processingLimits.maxCharsPerChunk > 0 ∧
+    processingLimits.maxCharsPerChunk ≥ processingLimits.chunkThreshold * 10 ∧
+    processingLimits.webMaxFileSize ≥ (tierLimits .pro).maxFileSizePerSource ∧
     processingLimits.maxDirectoryDepth > 0 ∧
     processingLimits.maxFilesPerBundle > 0 := by
   decide

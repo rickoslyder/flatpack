@@ -14,6 +14,7 @@ import type {
 } from "./platform-adapter.js";
 import type { DirectoryScanner } from "../analyzer/index.js";
 import type { OutputWriter } from "../output/index.js";
+import { CANONICAL_PROCESSING_LIMITS } from "../state/index.js";
 
 /**
  * Web adapter stub
@@ -25,7 +26,7 @@ export class WebAdapter implements PlatformAdapter {
     hasNativeDialogs: false,
     hasOcrSupport: false,
     hasZipSupport: true,
-    maxFileSize: 2 * 1024 * 1024 * 1024, // 2GB
+    maxFileSize: CANONICAL_PROCESSING_LIMITS.WEB_MAX_FILE_SIZE,
     platformName: "web",
   };
 

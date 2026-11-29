@@ -46,6 +46,12 @@ MODELS: list[tuple[str, str, int, str | None]] = [
         12,
         "CancelledNeverResurrects",
     ),
+    (
+        "PipelineSessionLifecycle.tla",
+        "PipelineSessionLifecycle_BuggyRetryDeadlock.cfg",
+        12,
+        "ActiveWorkerMatchesPhase",
+    ),
     ("OutputPlanAndWriteAtomicity.tla", "OutputPlanAndWriteAtomicity_Fixed.cfg", 0, None),
     (
         "OutputPlanAndWriteAtomicity.tla",
@@ -64,6 +70,12 @@ MODELS: list[tuple[str, str, int, str | None]] = [
         "OutputPlanAndWriteAtomicity_BuggyExceedTierCap.cfg",
         12,
         "OutputsWithinTierCap",
+    ),
+    (
+        "OutputPlanAndWriteAtomicity.tla",
+        "OutputPlanAndWriteAtomicity_BuggyPartialWriteOnCancel.cfg",
+        12,
+        "CancelledEmitsNoFinalOutputs",
     ),
 ]
 

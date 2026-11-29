@@ -55,7 +55,8 @@ export interface OutputWriter {
   writeAll(
     files: OutputFile[],
     config: OutputConfig,
-    onProgress?: OutputProgress
+    onProgress?: OutputProgress,
+    signal?: AbortSignal
   ): Promise<void>;
 
   writeFile(

@@ -61,6 +61,19 @@ function stripRtf(rtf: string): string {
   while (i < text.length) {
     const char = text[i]!;
 
+    // Handle escaped backslashes and braces BEFORE brace-depth tracking,
+    // including inside skipped/ignorable destinations (`{\*\hidden \}...}`).
+    if (char === "\\" && i + 1 < text.length) {
+      const next = text[i + 1]!;
+      if (next === "\\" || next === "{" || next === "}") {
+        if (!skipGroup) {
+          output.push(next);
+        }
+        i += 2;
+        continue;
+      }
+    }
+
     if (char === "{") {
       braceDepth++;
       if (!skipGroup) {
@@ -119,22 +132,6 @@ function stripRtf(rtf: string): string {
 
       if (window.startsWith("\\~")) {
         output.push(" ");
-        i += 2;
-        continue;
-      }
-
-      if (window.startsWith("\\\\")) {
-        output.push("\\");
-        i += 2;
-        continue;
-      }
-      if (window.startsWith("\\{")) {
-        output.push("{");
-        i += 2;
-        continue;
-      }
-      if (window.startsWith("\\}")) {
-        output.push("}");
         i += 2;
         continue;
       }

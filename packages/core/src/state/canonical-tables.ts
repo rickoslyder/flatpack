@@ -58,8 +58,8 @@ export const SESSION_PHASE_TRANSITIONS: Readonly<
   preview: ["processing", "scanning", "input", "cancelled"],
   processing: ["results", "cancelled", "failed"],
   results: ["input", "scanning"],
-  cancelled: ["input", "preview", "scanning"],
-  failed: ["input", "preview", "scanning"],
+  cancelled: ["input", "preview", "processing", "scanning"],
+  failed: ["input", "preview", "processing", "scanning"],
 } as const;
 
 export function canTransitionSessionPhase(
@@ -129,7 +129,7 @@ export const PIPELINE_TERMINAL_STAGES: readonly PipelineStage[] = [
 export const PIPELINE_STAGE_TRANSITIONS: Readonly<
   Record<PipelineStage, readonly PipelineStage[]>
 > = {
-  idle: ["scanning", "analyzing", "processing"],
+  idle: ["scanning", "analyzing", "processing", "cancelled"],
   scanning: [
     "analyzing",
     "planning",
@@ -219,14 +219,14 @@ export const CANONICAL_TIER_LIMITS: Readonly<Record<NotebookTier, Readonly<TierL
 export const CANONICAL_PROCESSING_LIMITS = {
   CHUNK_THRESHOLD: 450_000,
   DEFAULT_SOFT_WARNING: 200_000,
-  WEB_MAX_FILE_SIZE: 2 * 1024 * 1024 * 1024, // 2 GiB
+  WEB_MAX_FILE_SIZE: 500 * 1024 * 1024, // 500 MiB
   MIN_CHUNK_WORDS: 1_000,
   CHUNK_OVERLAP_WORDS: 100,
   MAX_DIRECTORY_DEPTH: 50,
   MAX_FILES_PER_BUNDLE: 100,
   TARGET_BUNDLE_SIZE: 50_000,
   MAX_FILENAME_BYTES: 255,
-  MAX_CHARS_PER_CHUNK: 500_000,
+  MAX_CHARS_PER_CHUNK: 4_500_000,
 } as const;
 
 export const CANONICAL_ZIP_SAFETY_LIMITS = {
@@ -273,6 +273,16 @@ export const FILE_TIERS: readonly FileTier[] = [
   "conversion",
   "ocr",
   "unsupported",
+] as const;
+
+export const FILE_ACTIONS: readonly FileAction[] = [
+  "keep",
+  "convert",
+  "chunk",
+  "merge",
+  "ocr",
+  "skip",
+  "fail",
 ] as const;
 
 export const CONVERTER_KINDS: readonly ConverterKind[] = [

@@ -19,6 +19,8 @@ type GlobToken =
 
 interface CompiledAlternative {
   tokens: GlobToken[];
+  stateOffsets: number[];
+  acceptState: number;
 }
 
 interface CompiledPattern {
@@ -40,18 +42,20 @@ export class GlobMatcher {
   }
 
   /**
-   * Check if a path matches any of the patterns
+   * Check if a path matches the compiled pattern list using last-match-wins
+   * (.gitignore-compatible) negation precedence.
    */
   matches(path: string): boolean {
     const normalizedPath = normalizePath(path).toLowerCase();
+    let matched = false;
 
     for (const pattern of this.patterns) {
       if (matchesCompiledPattern(pattern, normalizedPath)) {
-        return !pattern.negated;
+        matched = !pattern.negated;
       }
     }
 
-    return false;
+    return matched;
   }
 
   /**
@@ -153,20 +157,32 @@ function tokenizeGlob(pattern: string): GlobToken[] {
     }
 
     if (ch === "[") {
-      const closeIndex = lower.indexOf("]", i + 1);
-      if (closeIndex === -1 || closeIndex === i + 1) {
+      // Support POSIX leading ']' inside character classes (e.g., []a], [!]], [^]])
+      let searchStart = i + 1;
+      let negated = false;
+      if (
+        searchStart < lower.length &&
+        (lower[searchStart] === "!" || lower[searchStart] === "^")
+      ) {
+        negated = true;
+        searchStart++;
+      }
+
+      const contentStart = searchStart;
+      if (searchStart < lower.length && lower[searchStart] === "]") {
+        // Leading ']' immediately after '[' or '[!'/'[^' is a literal class member
+        searchStart++;
+      }
+
+      const closeIndex = lower.indexOf("]", searchStart);
+      if (closeIndex === -1 || closeIndex === contentStart) {
         tokens.push({ kind: "literal", char: ch });
         i++;
         continue;
       }
 
-      const rawClass = lower.slice(i + 1, closeIndex);
+      const rawClass = lower.slice(contentStart, closeIndex);
       let idx = 0;
-      let negated = false;
-      if (rawClass[0] === "!" || rawClass[0] === "^") {
-        negated = true;
-        idx = 1;
-      }
 
       const chars = new Set<string>();
       const ranges: Array<[number, number]> = [];
@@ -224,9 +240,17 @@ function compilePattern(pattern: string): CompiledPattern {
   }
 
   const expanded = expandBraces(p);
-  const alternatives: CompiledAlternative[] = expanded.map((alt) => ({
-    tokens: tokenizeGlob(alt),
-  }));
+  const alternatives: CompiledAlternative[] = expanded.map((alt) => {
+    const tokens = tokenizeGlob(alt);
+    const stateOffsets: number[] = [0];
+    for (const tok of tokens) {
+      const prev = stateOffsets[stateOffsets.length - 1]!;
+      // globstarSlash uses 2 NFA states: entry (epsilon to next) and consume (exits ONLY on '/')
+      stateOffsets.push(prev + (tok.kind === "globstarSlash" ? 2 : 1));
+    }
+    const acceptState = stateOffsets[stateOffsets.length - 1]!;
+    return { tokens, stateOffsets, acceptState };
+  });
 
   return {
     original: pattern,
@@ -256,14 +280,20 @@ function matchesCharClass(
 
 /**
  * Apply epsilon closure on NFA state array for zero-width wildcard tokens
- * (`star`, `globstar`, `globstarSlash`).
+ * (`star`, `globstar`, and ONLY the entry state of `globstarSlash` — never its
+ * consuming substate, so globstar-slash cannot exit mid-segment without seeing `'/'`).
  */
-function epsilonClose(states: Uint8Array, tokens: GlobToken[]): void {
-  for (let s = 0; s < tokens.length; s++) {
+function epsilonClose(
+  states: Uint8Array,
+  tokens: GlobToken[],
+  stateOffsets: number[]
+): void {
+  for (let t = 0; t < tokens.length; t++) {
+    const s = stateOffsets[t]!;
     if (states[s] === 1) {
-      const kind = tokens[s]!.kind;
+      const kind = tokens[t]!.kind;
       if (kind === "star" || kind === "globstar" || kind === "globstarSlash") {
-        states[s + 1] = 1;
+        states[stateOffsets[t + 1]!] = 1;
       }
     }
   }
@@ -275,15 +305,15 @@ function epsilonClose(states: Uint8Array, tokens: GlobToken[]): void {
  * - A match succeeds if the accept state is reached at end-of-string OR right before a '/'
  *   (matching directories and their contents, matching legacy globToRegex semantics).
  */
-function runGlobNfa(tokens: GlobToken[], anchored: boolean, path: string): boolean {
-  const numStates = tokens.length + 1;
-  const acceptState = tokens.length;
+function runGlobNfa(alt: CompiledAlternative, anchored: boolean, path: string): boolean {
+  const { tokens, stateOffsets, acceptState } = alt;
+  const numStates = acceptState + 1;
 
   let current = new Uint8Array(numStates);
   let next = new Uint8Array(numStates);
 
   current[0] = 1;
-  epsilonClose(current, tokens);
+  epsilonClose(current, tokens, stateOffsets);
 
   if (path.length === 0) {
     return current[acceptState] === 1;
@@ -299,42 +329,56 @@ function runGlobNfa(tokens: GlobToken[], anchored: boolean, path: string): boole
 
     next.fill(0);
 
-    for (let s = 0; s < tokens.length; s++) {
+    for (let t = 0; t < tokens.length; t++) {
+      const s = stateOffsets[t]!;
+      const nextS = stateOffsets[t + 1]!;
+      const tok = tokens[t]!;
+
+      if (tok.kind === "globstarSlash") {
+        // Entry state s: on any char enter consume state (s+1); on '/' may also exit to nextS
+        if (current[s] === 1) {
+          next[s + 1] = 1;
+          if (ch === "/") {
+            next[nextS] = 1;
+          }
+        }
+        // Consume state s+1: self-loops on any char; exits to nextS ONLY upon consuming '/'
+        if (current[s + 1] === 1) {
+          next[s + 1] = 1;
+          if (ch === "/") {
+            next[nextS] = 1;
+          }
+        }
+        continue;
+      }
+
       if (current[s] !== 1) continue;
-      const tok = tokens[s]!;
 
       switch (tok.kind) {
         case "literal":
           if (ch === tok.char) {
-            next[s + 1] = 1;
+            next[nextS] = 1;
           }
           break;
         case "anyChar":
           if (ch !== "/") {
-            next[s + 1] = 1;
+            next[nextS] = 1;
           }
           break;
         case "charClass":
           if (matchesCharClass(tok, ch)) {
-            next[s + 1] = 1;
+            next[nextS] = 1;
           }
           break;
         case "star":
           if (ch !== "/") {
             next[s] = 1;
-            next[s + 1] = 1;
+            next[nextS] = 1;
           }
           break;
         case "globstar":
           next[s] = 1;
-          next[s + 1] = 1;
-          break;
-        case "globstarSlash":
-          // Stay in globstarSlash consuming any char; exit to s+1 upon consuming '/'
-          next[s] = 1;
-          if (ch === "/") {
-            next[s + 1] = 1;
-          }
+          next[nextS] = 1;
           break;
       }
     }
@@ -344,7 +388,7 @@ function runGlobNfa(tokens: GlobToken[], anchored: boolean, path: string): boole
       next[0] = 1;
     }
 
-    epsilonClose(next, tokens);
+    epsilonClose(next, tokens, stateOffsets);
 
     // Swap buffers (zero per-character allocation)
     const tmp = current;
@@ -357,7 +401,7 @@ function runGlobNfa(tokens: GlobToken[], anchored: boolean, path: string): boole
 
 function matchesCompiledPattern(pattern: CompiledPattern, normalizedPath: string): boolean {
   for (const alt of pattern.alternatives) {
-    if (runGlobNfa(alt.tokens, pattern.anchored, normalizedPath)) {
+    if (runGlobNfa(alt, pattern.anchored, normalizedPath)) {
       return true;
     }
   }

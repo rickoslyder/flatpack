@@ -94,7 +94,8 @@ describe("Phase 1 Characterization: glob-matcher", () => {
     expect(matcher.filter(paths)).toEqual(["debug.log", "dist/bundle.js"]);
     expect(matcher.exclude(paths)).toEqual(["src/a.ts", "README.md"]);
     expect(matchesAny("debug.log", ["*.md", "*.log"])).toBe(true);
-    expect(new GlobMatcher(["!keep.log", "*.log"]).matches("keep.log")).toBe(false);
+    expect(new GlobMatcher(["*.log", "!keep.log"]).matches("keep.log")).toBe(false);
+    expect(new GlobMatcher(["*.log", "!keep.log"]).matches("other.log")).toBe(true);
   });
 });
 

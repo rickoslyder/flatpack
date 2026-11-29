@@ -24,10 +24,13 @@ import {
   createIgnoreMatcher,
   getMaxDepth,
   shouldAbort,
+  assertSafeInputRelativePath,
   assertSafeRelativePath,
   assertSafeZipEntryPath,
   getExtension,
+  CANONICAL_PROCESSING_LIMITS,
   CANONICAL_ZIP_SAFETY_LIMITS,
+  FlatpackError,
   utf8ByteLength,
   type GlobMatcher,
 } from "@flatpack/core";
@@ -39,7 +42,7 @@ const webCapabilities: PlatformCapabilities = {
   hasNativeDialogs: hasFileSystemAccessApi,
   hasOcrSupport: false,
   hasZipSupport: true,
-  maxFileSize: 500 * 1024 * 1024, // 500MB
+  maxFileSize: CANONICAL_PROCESSING_LIMITS.WEB_MAX_FILE_SIZE,
   platformName: "web",
 };
 
@@ -194,7 +197,9 @@ class WebDirectoryScanner implements DirectoryScanner {
     if (this.rootPath && path.startsWith(this.rootPath + "/")) {
       relativePath = path.slice(this.rootPath.length + 1);
     }
-    const safeRelative = assertSafeRelativePath(relativePath, "file path");
+    // Use input-appropriate traversal guard so valid macOS/Linux input names
+    // containing ":" (e.g., "Screenshot 10:30:00.png") or trailing spaces are readable
+    const safeRelative = assertSafeInputRelativePath(relativePath, "input file path");
     return safeRelative.split("/");
   }
 
@@ -216,6 +221,14 @@ class WebDirectoryScanner implements DirectoryScanner {
 
     const fileHandle = await currentHandle.getFileHandle(fileName);
     const file = await fileHandle.getFile();
+    if (file.size > CANONICAL_PROCESSING_LIMITS.WEB_MAX_FILE_SIZE) {
+      throw new FlatpackError(
+        `File "${path}" size (${file.size} bytes) exceeds web safety limit (${CANONICAL_PROCESSING_LIMITS.WEB_MAX_FILE_SIZE} bytes)`,
+        "EXCEEDS_SIZE_LIMIT",
+        "error",
+        path
+      );
+    }
     const data = new Uint8Array(await file.arrayBuffer());
 
     this.fileCache.set(path, data);
@@ -281,7 +294,7 @@ class WebDirectoryScanner implements DirectoryScanner {
 /**
  * Web Output Writer
  */
-class WebOutputWriter implements OutputWriter {
+export class WebOutputWriter implements OutputWriter {
   private outputHandle: FileSystemDirectoryHandle | null = null;
   private files: Map<string, Uint8Array | string> = new Map();
 
@@ -292,18 +305,69 @@ class WebOutputWriter implements OutputWriter {
   async writeAll(
     files: OutputFile[],
     config: OutputConfig,
-    onProgress?: OutputProgress
+    onProgress?: OutputProgress,
+    signal?: AbortSignal
   ): Promise<void> {
     const total = files.length;
-    let current = 0;
 
-    for (const file of files) {
-      const safePath = assertSafeRelativePath(file.path, "output path");
-      const outputPath = `${config.outputPath}/${safePath}`;
-      await this.writeFile(safePath, file.content, outputPath);
-      current++;
-      onProgress?.(current, total, safePath);
+    if (!this.outputHandle) {
+      // Stage in-memory writes atomically so cancellation mid-write leaves ZERO partial outputs
+      const staged = new Map<string, Uint8Array | string>();
+      let current = 0;
+      for (const file of files) {
+        if (signal?.aborted) {
+          throw new Error("Processing aborted");
+        }
+        const safePath = assertSafeRelativePath(file.path, "output path");
+        staged.set(safePath, file.content);
+        current++;
+        onProgress?.(current, total, safePath);
+      }
+      if (signal?.aborted) {
+        throw new Error("Processing aborted");
+      }
+      for (const [k, v] of staged) {
+        this.files.set(k, v);
+      }
+      return;
     }
+
+    const writtenPaths: string[] = [];
+    let current = 0;
+    try {
+      for (const file of files) {
+        if (signal?.aborted) {
+          throw new Error("Processing aborted");
+        }
+        const safePath = assertSafeRelativePath(file.path, "output path");
+        const outputPath = `${config.outputPath}/${safePath}`;
+        await this.writeFile(safePath, file.content, outputPath);
+        writtenPaths.push(safePath);
+        current++;
+        onProgress?.(current, total, safePath);
+      }
+      if (signal?.aborted) {
+        throw new Error("Processing aborted");
+      }
+    } catch (error) {
+      // Best-effort cleanup of partially written files on abort or error
+      for (const relPath of writtenPaths.reverse()) {
+        await this.removeWrittenEntry(relPath).catch(() => {});
+      }
+      throw error;
+    }
+  }
+
+  private async removeWrittenEntry(safePath: string): Promise<void> {
+    if (!this.outputHandle) return;
+    const parts = safePath.split("/");
+    const fileName = parts.pop();
+    if (!fileName) return;
+    let currentHandle = this.outputHandle;
+    for (const part of parts) {
+      currentHandle = await currentHandle.getDirectoryHandle(part);
+    }
+    await currentHandle.removeEntry(fileName);
   }
 
   async writeFile(path: string, content: string | Uint8Array, _outputPath: string): Promise<void> {
@@ -404,6 +468,8 @@ class WebOutputWriter implements OutputWriter {
   }
 }
 
+const BLOB_URL_REVOKE_DELAY_MS = 60_000;
+
 /**
  * Web Platform Adapter
  */
@@ -412,6 +478,7 @@ export class WebAdapter implements PlatformAdapter {
 
   private scanner = new WebDirectoryScanner();
   private writer = new WebOutputWriter();
+  private pendingBlobRevocations = new Map<string, ReturnType<typeof setTimeout>>();
 
   getScanner(): DirectoryScanner {
     return this.scanner;
@@ -419,6 +486,32 @@ export class WebAdapter implements PlatformAdapter {
 
   getWriter(): OutputWriter {
     return this.writer;
+  }
+
+  /**
+   * Create a fresh isolated in-memory output writer for a single processing run.
+   */
+  createMemoryWriter(): WebOutputWriter {
+    return new WebOutputWriter();
+  }
+
+  /**
+   * Revoke any pending deferred download Blob URLs (e.g., on app unmount).
+   */
+  disposePendingDownloads(): void {
+    for (const [url, timer] of this.pendingBlobRevocations) {
+      clearTimeout(timer);
+      URL.revokeObjectURL(url);
+    }
+    this.pendingBlobRevocations.clear();
+  }
+
+  private scheduleBlobUrlRevoke(url: string, delayMs: number = BLOB_URL_REVOKE_DELAY_MS): void {
+    const timer = setTimeout(() => {
+      this.pendingBlobRevocations.delete(url);
+      URL.revokeObjectURL(url);
+    }, delayMs);
+    this.pendingBlobRevocations.set(url, timer);
   }
 
   async selectFolder(_options?: DialogOptions): Promise<SelectionResult | null> {
@@ -583,16 +676,21 @@ export class WebAdapter implements PlatformAdapter {
       zip.file(safePath, content);
     }
 
+    // Validate download filename BEFORE allocating the Blob / Object URL
+    const safeDownloadName = assertSafeRelativePath(fileName, "download filename");
     const blob = await zip.generateAsync({ type: "blob" });
     const url = URL.createObjectURL(blob);
     try {
       const a = document.createElement("a");
       a.href = url;
-      a.download = assertSafeRelativePath(fileName, "download filename");
+      a.download = safeDownloadName;
       a.click();
-    } finally {
+    } catch (error) {
       URL.revokeObjectURL(url);
+      throw error;
     }
+    // Defer URL revocation so browsers can asynchronously initiate the Blob download
+    this.scheduleBlobUrlRevoke(url);
   }
 }
 

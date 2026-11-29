@@ -12,6 +12,7 @@ const CONTROL_OR_NUL_RE = /[\x00-\x1f\x7f]/;
 // eslint-disable-next-line no-control-regex
 const CONTROL_OR_NUL_GLOBAL_RE = /[\x00-\x1f\x7f]+/g;
 const WINDOWS_DRIVE_PREFIX_RE = /^[a-zA-Z]:/;
+const WINDOWS_DRIVE_ROOT_RE = /^[a-zA-Z]:(?:[/\\]|$)/;
 const FORBIDDEN_FILENAME_CHARS_RE = /[<>:"/\\|?*]/;
 const FORBIDDEN_FILENAME_CHARS_GLOBAL_RE = /[<>:"/\\|?*]/g;
 
@@ -85,12 +86,15 @@ export function truncateToUtf8Bytes(str: string, maxBytes: number): string {
 
 /**
  * Check whether a filename (with or without extension) is a Windows reserved device name.
+ * Strips trailing spaces and dots before the first dot to match Windows DOS device resolution
+ * (e.g., "CON .txt" resolves to device CON on Windows).
  */
 export function isWindowsReservedName(filename: string): boolean {
   const trimmed = filename.trim();
   if (!trimmed) return false;
   const firstDot = trimmed.indexOf(".");
-  const base = firstDot === -1 ? trimmed : trimmed.slice(0, firstDot);
+  const rawBase = firstDot === -1 ? trimmed : trimmed.slice(0, firstDot);
+  const base = rawBase.replace(/[\s.]+$/g, "");
   return WINDOWS_RESERVED_BASE_RE.test(base);
 }
 
@@ -99,6 +103,49 @@ export function isWindowsReservedName(filename: string): boolean {
  */
 export function hasUnsafeControlChars(value: string): boolean {
   return CONTROL_OR_NUL_RE.test(value);
+}
+
+/**
+ * Validate whether an INPUT relative path is safe against directory traversal and
+ * control/NUL injection without rejecting valid macOS/Linux input characters such as
+ * colons (e.g., "Screenshot 10:30:00.png") or trailing spaces.
+ */
+export function isSafeInputRelativePath(path: string): boolean {
+  if (!path || hasUnsafeControlChars(path)) {
+    return false;
+  }
+  if (path.startsWith("/") || path.startsWith("\\") || WINDOWS_DRIVE_ROOT_RE.test(path)) {
+    return false;
+  }
+
+  const normalized = path.replace(/\\/g, "/");
+  const segments = normalized.split("/");
+  for (const segment of segments) {
+    if (segment.length === 0 || segment === "." || segment === "..") {
+      return false;
+    }
+  }
+
+  return true;
+}
+
+/**
+ * Assert that an input relative path is free of traversal/control characters and
+ * return its forward-slash normalized form.
+ */
+export function assertSafeInputRelativePath(
+  path: string,
+  label: string = "input path"
+): string {
+  if (!isSafeInputRelativePath(path)) {
+    throw new FlatpackError(
+      `Unsafe ${label}: "${path.replace(CONTROL_OR_NUL_GLOBAL_RE, "?")}"`,
+      "PERMISSION_DENIED",
+      "error",
+      path
+    );
+  }
+  return path.replace(/\\/g, "/");
 }
 
 /**
@@ -171,13 +218,16 @@ export function sanitizeOutputFilename(
   maxBytes: number = CANONICAL_PROCESSING_LIMITS.MAX_FILENAME_BYTES
 ): string {
   const safeSep = separator === "-" ? "-" : "_";
+  const requestedMax = Number.isFinite(maxBytes)
+    ? Math.floor(maxBytes)
+    : CANONICAL_PROCESSING_LIMITS.MAX_FILENAME_BYTES;
   const effectiveMaxBytes = Math.max(
-    16,
-    Math.min(maxBytes, CANONICAL_PROCESSING_LIMITS.MAX_FILENAME_BYTES)
+    1,
+    Math.min(requestedMax, CANONICAL_PROCESSING_LIMITS.MAX_FILENAME_BYTES)
   );
 
   // Strip NUL and control characters
-  let cleaned = filename.replace(CONTROL_OR_NUL_GLOBAL_RE, "");
+  const cleaned = filename.replace(CONTROL_OR_NUL_GLOBAL_RE, "");
 
   // Extract extension from cleaned filename
   const lastDotIndex = cleaned.lastIndexOf(".");
@@ -205,7 +255,10 @@ export function sanitizeOutputFilename(
   }
 
   // Cap extension byte length so base always has space
-  if (utf8ByteLength(extension) > Math.floor(effectiveMaxBytes / 2)) {
+  if (
+    utf8ByteLength(extension) > Math.floor(effectiveMaxBytes / 2) ||
+    utf8ByteLength(extension) >= effectiveMaxBytes
+  ) {
     extension = "";
   }
 
@@ -224,11 +277,19 @@ export function sanitizeOutputFilename(
   if (utf8ByteLength(baseName) > maxBaseBytes) {
     baseName = truncateToUtf8Bytes(baseName, maxBaseBytes).replace(/[\s.]+$/g, "");
     if (!baseName) {
-      baseName = "unnamed";
+      baseName = truncateToUtf8Bytes("unnamed", maxBaseBytes) || "f";
     }
     if (isWindowsReservedName(baseName)) {
-      baseName = truncateToUtf8Bytes(`${safeSep}${baseName}`, maxBaseBytes);
+      baseName = truncateToUtf8Bytes(`${safeSep}${baseName}`, maxBaseBytes).replace(/[\s.]+$/g, "");
+      if (!baseName) {
+        baseName = "f";
+      }
     }
+  }
+
+  // Final safety check on tiny budgets where fallback itself might exceed maxBaseBytes
+  if (utf8ByteLength(baseName) > maxBaseBytes) {
+    baseName = truncateToUtf8Bytes(baseName, maxBaseBytes).replace(/[\s.]+$/g, "") || "f";
   }
 
   return `${baseName}${extension}`;
@@ -416,7 +477,15 @@ export function resolveCollision(
   separator: string = "_",
   maxBytes: number = CANONICAL_PROCESSING_LIMITS.MAX_FILENAME_BYTES
 ): string {
-  const safeName = sanitizeOutputFilename(name, separator, maxBytes);
+  const safeSep = separator === "-" ? "-" : "_";
+  const requestedMax = Number.isFinite(maxBytes)
+    ? Math.floor(maxBytes)
+    : CANONICAL_PROCESSING_LIMITS.MAX_FILENAME_BYTES;
+  const effectiveMaxBytes = Math.max(
+    1,
+    Math.min(requestedMax, CANONICAL_PROCESSING_LIMITS.MAX_FILENAME_BYTES)
+  );
+  const safeName = sanitizeOutputFilename(name, safeSep, effectiveMaxBytes);
   const lowerExisting = toLowerSet(existingNames);
 
   if (!lowerExisting.has(safeName.toLowerCase())) {
@@ -427,25 +496,41 @@ export function resolveCollision(
   const hasExtension = lastDotIndex > 0 && lastDotIndex < safeName.length - 1;
   const baseName = hasExtension ? safeName.slice(0, lastDotIndex) : safeName;
   const extension = hasExtension ? safeName.slice(lastDotIndex) : "";
-  const effectiveMaxBytes = Math.max(
-    16,
-    Math.min(maxBytes, CANONICAL_PROCESSING_LIMITS.MAX_FILENAME_BYTES)
-  );
+  const extBytes = utf8ByteLength(extension);
 
   let counter = 1;
   let candidate: string;
 
   do {
-    const suffix = `${separator}${counter}`;
-    const budget = Math.max(
-      1,
-      effectiveMaxBytes - utf8ByteLength(suffix) - utf8ByteLength(extension)
-    );
-    let trimmedBase = truncateToUtf8Bytes(baseName, budget).replace(/[\s.]+$/g, "");
-    if (!trimmedBase) {
-      trimmedBase = "f";
+    const suffix = `${safeSep}${counter}`;
+    const suffixBytes = utf8ByteLength(suffix);
+    const activeExt =
+      suffixBytes + extBytes + 1 <= effectiveMaxBytes ? extension : "";
+    const activeExtBytes = activeExt ? extBytes : 0;
+
+    if (suffixBytes + activeExtBytes + 1 <= effectiveMaxBytes) {
+      const budget = effectiveMaxBytes - suffixBytes - activeExtBytes;
+      let trimmedBase = truncateToUtf8Bytes(baseName, budget).replace(/[\s.]+$/g, "");
+      if (!trimmedBase) {
+        trimmedBase = "f";
+      }
+      candidate = `${trimmedBase}${suffix}${activeExt}`;
+      if (isWindowsReservedName(candidate)) {
+        const escapedBase =
+          truncateToUtf8Bytes(`${safeSep}${trimmedBase}`, budget).replace(/[\s.]+$/g, "") || "f";
+        candidate = `${escapedBase}${suffix}${activeExt}`;
+      }
+    } else if (utf8ByteLength(String(counter)) <= effectiveMaxBytes) {
+      candidate = String(counter);
+    } else {
+      throw new FlatpackError(
+        `Unable to resolve collision for "${safeName}" within ${effectiveMaxBytes} UTF-8 bytes`,
+        "PATH_TOO_LONG",
+        "error",
+        name
+      );
     }
-    candidate = `${trimmedBase}${suffix}${extension}`;
+
     counter++;
   } while (lowerExisting.has(candidate.toLowerCase()));
 

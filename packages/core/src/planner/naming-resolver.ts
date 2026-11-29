@@ -164,7 +164,8 @@ function addNumericSuffix(
   separator: string,
   usedLowerNames: Set<string>
 ): string {
-  const safeName = sanitizeOutputFilename(name, separator);
+  const safeSep = separator === "-" ? "-" : "_";
+  const safeName = sanitizeOutputFilename(name, safeSep);
   const ext = getExtension(safeName);
   const base = ext ? safeName.slice(0, -(ext.length + 1)) : safeName;
   const extension = ext ? `.${ext}` : "";
@@ -173,7 +174,7 @@ function addNumericSuffix(
   let newName: string;
 
   do {
-    const suffixText = `${separator}${suffix}`;
+    const suffixText = `${safeSep}${suffix}`;
     const budget = Math.max(
       1,
       PROCESSING_LIMITS.MAX_FILENAME_BYTES -
@@ -266,8 +267,9 @@ export function createChunkNamingScheme(
   existingNames: Set<string>,
   separator: string = "_"
 ): string[] {
+  const safeSep = separator === "-" ? "-" : "_";
   const count = Math.max(1, Math.floor(chunkCount));
-  const safeBaseName = sanitizeOutputFilename(baseName, separator);
+  const safeBaseName = sanitizeOutputFilename(baseName, safeSep);
   const ext = getExtension(safeBaseName);
   const base = ext ? safeBaseName.slice(0, -(ext.length + 1)) : safeBaseName;
   const extension = ext ? `.${ext}` : ".md";
@@ -278,7 +280,7 @@ export function createChunkNamingScheme(
 
   for (let i = 1; i <= count; i++) {
     const partNum = String(i).padStart(padLength, "0");
-    const partTag = `${separator}Part${partNum}`;
+    const partTag = `${safeSep}Part${partNum}`;
     const budget = Math.max(
       1,
       PROCESSING_LIMITS.MAX_FILENAME_BYTES -
@@ -289,7 +291,7 @@ export function createChunkNamingScheme(
     let name = `${trimmedBase}${partTag}${extension}`;
 
     if (tempUsed.has(name.toLowerCase())) {
-      name = addNumericSuffix(name, 1, separator, tempUsed);
+      name = addNumericSuffix(name, 1, safeSep, tempUsed);
     }
 
     names.push(name);

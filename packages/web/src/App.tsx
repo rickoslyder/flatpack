@@ -1,7 +1,8 @@
 /**
  * Main Flatpack Web Application
- * Hardened with monotonic run-generation guards, canonical phase validation,
- * core converter/plan output names, and leak-free timer/abort teardown on unmount.
+ * Wired to hardened @flatpack/ui Zustand stores (useSessionStore, useProcessingStore)
+ * and @flatpack/core's canonical analyzeFiles + processFiles pipeline (bundling,
+ * semantic chunking, accurate word counts, and atomic output generation).
  */
 
 import { useState, useCallback, useRef, useEffect, useMemo } from "react";
@@ -12,6 +13,8 @@ import {
   PreviewPhase,
   ProcessingPhaseView,
   ResultsPhase,
+  useSessionStore,
+  useProcessingStore,
   type AppPhase,
   type PreviewFileNode,
   type PreviewStats,
@@ -22,19 +25,15 @@ import {
   type FailedFile,
 } from "@flatpack/ui";
 import {
+  analyzeFiles,
   generateProcessingPlan,
-  classifyFile,
-  convert,
-  injectMetadata,
-  createMonotonicGenerationGuard,
-  canTransitionSessionPhase,
-  assertSafeRelativePath,
+  processFiles,
   DEFAULT_CONFIG,
   TIER_LIMITS,
-  OUTPUT_FILES,
   type ScanResult,
   type ScannedFile,
   type ProcessingPlan,
+  type ProcessingResults,
   type AnalyzedFile,
   type FlatpackConfig,
   type SessionPhase,
@@ -54,9 +53,13 @@ function buildPreviewTree(
     return a.relativePath.localeCompare(b.relativePath);
   });
 
+  const plannedByPath = new Map(
+    (plan?.files ?? []).map((f) => [f.source.relativePath, f])
+  );
+
   for (const file of sortedFiles) {
     const analyzed = analyzedMap.get(file.relativePath);
-    const planned = plan?.files.find((f) => f.source.relativePath === file.relativePath);
+    const planned = plannedByPath.get(file.relativePath);
 
     let action: PreviewFileNode["action"] = undefined;
     let warning: string | undefined;
@@ -120,6 +123,7 @@ function calculateStats(
     else if (p.action === "ocr") actions.ocr++;
     else if (p.action === "fail" || p.action === "skip") actions.fail++;
   }
+  actions.fail += plan.skipped.length;
 
   const totalSize = files.reduce((sum, f) => sum + (f.isDirectory ? 0 : f.size), 0);
   const totalWords = analyzed.reduce((sum, f) => sum + (f.wordCount || 0), 0);
@@ -158,15 +162,16 @@ function generateWarnings(plan: ProcessingPlan): Warning[] {
   return warnings;
 }
 
-function toAppPhase(sessionPhase: SessionPhase): AppPhase {
+function toAppPhase(sessionPhase: SessionPhase, hasPreview: boolean): AppPhase {
   switch (sessionPhase) {
     case "input":
     case "scanning":
       return "input";
     case "preview":
+      return "preview";
     case "cancelled":
     case "failed":
-      return "preview";
+      return hasPreview ? "preview" : "input";
     case "processing":
       return "processing";
     case "results":
@@ -175,16 +180,20 @@ function toAppPhase(sessionPhase: SessionPhase): AppPhase {
 }
 
 export default function App() {
-  const [sessionPhase, setSessionPhase] = useState<SessionPhase>("input");
+  // Canonical Zustand stores (single source of truth for phase & generation guards)
+  const sessionPhase = useSessionStore((s) => s.phase);
+  const plan = useSessionStore((s) => s.plan);
+  const processingResults = useSessionStore((s) => s.results);
+  const progress = useProcessingStore((s) => s.progress);
+  const currentFile = useProcessingStore((s) => s.currentFile);
+
   const [isLoading, setIsLoading] = useState(false);
   const [logEntries, setLogEntries] = useState<LogEntry[]>([]);
-  const [progress, setProgress] = useState(0);
   const [processedCount, setProcessedCount] = useState(0);
+  const [totalWorkItems, setTotalWorkItems] = useState(0);
   const [elapsedTime, setElapsedTime] = useState(0);
-  const [currentFile, setCurrentFile] = useState<string | null>(null);
 
   const [scanResult, setScanResult] = useState<ScanResult | null>(null);
-  const [plan, setPlan] = useState<ProcessingPlan | null>(null);
   const [previewFiles, setPreviewFiles] = useState<PreviewFileNode[]>([]);
   const [previewStats, setPreviewStats] = useState<PreviewStats | null>(null);
   const [warnings, setWarnings] = useState<Warning[]>([]);
@@ -192,8 +201,6 @@ export default function App() {
   const [outputFiles, setOutputFiles] = useState<Map<string, string | Uint8Array>>(new Map());
   const [processingDuration, setProcessingDuration] = useState(0);
 
-  const runGuardRef = useRef(createMonotonicGenerationGuard());
-  const abortControllerRef = useRef<AbortController | null>(null);
   const intervalRef = useRef<ReturnType<typeof setInterval> | null>(null);
   const timeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const startTimeRef = useRef<number>(0);
@@ -211,19 +218,12 @@ export default function App() {
     }
   }, []);
 
-  const transitionPhase = useCallback((next: SessionPhase) => {
-    setSessionPhase((prev) =>
-      prev === next || canTransitionSessionPhase(prev, next) ? next : prev
-    );
-  }, []);
-
-  // Unmount cleanup: abort any active run and clear all timers
+  // Unmount cleanup: abort any active run, clear all timers, and revoke pending download URLs
   useEffect(() => {
-    const guard = runGuardRef.current;
     return () => {
-      guard.next();
-      abortControllerRef.current?.abort();
       clearTimers();
+      useProcessingStore.getState().reset();
+      webAdapter.disposePendingDownloads();
     };
   }, [clearTimers]);
 
@@ -235,21 +235,28 @@ export default function App() {
   }, []);
 
   const handleFolderSelect = useCallback(async () => {
-    abortControllerRef.current?.abort();
     clearTimers();
-    const runToken = runGuardRef.current.next();
-    const controller = new AbortController();
-    abortControllerRef.current = controller;
+    const controller = useProcessingStore.getState().startProcessing();
+    const runGen = useProcessingStore.getState().runGeneration;
+
+    useSessionStore.getState().resetSession();
+    const sessionGen = useSessionStore.getState().sessionGeneration;
+    useSessionStore.getState().setSessionPhase("scanning", sessionGen);
 
     setIsLoading(true);
-    transitionPhase("scanning");
 
     try {
       const result = await webAdapter.selectFolder();
-      if (!runGuardRef.current.isCurrent(runToken)) return;
+      if (
+        useProcessingStore.getState().runGeneration !== runGen ||
+        useSessionStore.getState().sessionGeneration !== sessionGen
+      ) {
+        return;
+      }
 
       if (!result) {
-        transitionPhase("input");
+        useProcessingStore.getState().reset();
+        useSessionStore.getState().setSessionPhase("input", sessionGen);
         setIsLoading(false);
         return;
       }
@@ -261,29 +268,36 @@ export default function App() {
         ignorePatterns: config.ignorePatterns,
         signal: controller.signal,
       });
-      if (!runGuardRef.current.isCurrent(runToken)) return;
+      if (
+        useProcessingStore.getState().runGeneration !== runGen ||
+        useSessionStore.getState().sessionGeneration !== sessionGen
+      ) {
+        return;
+      }
 
       setScanResult(scan);
       addLog("info", `Found ${scan.totalFiles} files in ${scan.totalDirectories} directories`);
 
-      const nonDirFiles = scan.files.filter((f) => !f.isDirectory);
-      const analyzed: AnalyzedFile[] = [];
-
-      for (const file of nonDirFiles) {
-        const classification = classifyFile(file.name, file.size);
-        analyzed.push({
-          ...file,
-          tier: classification.tier,
-          requiresOcr: classification.requiresOcr,
-          wordCount: 0,
-          isCopyProtected: false,
-          relatedFiles: [],
-          warnings: [],
-        });
+      // Run canonical @flatpack/core file analyzer for real word counts, encoding, & warnings
+      useProcessingStore.getState().setPhase("analyzing", "Analyzing files...", runGen);
+      const analyzed = await analyzeFiles(scan.files, {
+        config,
+        allFiles: scan.files,
+        readFile: (path) => scanner.readFile(path),
+        deepAnalysis: true,
+        signal: controller.signal,
+      });
+      if (
+        useProcessingStore.getState().runGeneration !== runGen ||
+        useSessionStore.getState().sessionGeneration !== sessionGen
+      ) {
+        return;
       }
 
+      useProcessingStore.getState().setPhase("planning", "Building processing plan...", runGen);
       const processingPlan = generateProcessingPlan(analyzed, config);
-      setPlan(processingPlan);
+      useSessionStore.getState().setAnalyzedFiles(analyzed, sessionGen);
+      useSessionStore.getState().setPlan(processingPlan, sessionGen);
 
       const analyzedMap = new Map(analyzed.map((a) => [a.relativePath, a]));
       const tree = buildPreviewTree(scan.files, analyzedMap, processingPlan);
@@ -296,18 +310,25 @@ export default function App() {
       setWarnings(warns);
 
       addLog("success", "Analysis complete");
-      transitionPhase("preview");
+      useProcessingStore.getState().reset();
+      useSessionStore.getState().setSessionPhase("preview", sessionGen);
     } catch (error) {
-      if (!runGuardRef.current.isCurrent(runToken)) return;
+      if (
+        useProcessingStore.getState().runGeneration !== runGen ||
+        useSessionStore.getState().sessionGeneration !== sessionGen
+      ) {
+        return;
+      }
       console.error("Failed to select folder:", error);
       addLog("error", `Failed: ${error instanceof Error ? error.message : "Unknown error"}`);
-      transitionPhase("input");
+      useProcessingStore.getState().reset();
+      useSessionStore.getState().setSessionPhase("input", sessionGen);
     } finally {
-      if (runGuardRef.current.isCurrent(runToken)) {
+      if (useSessionStore.getState().sessionGeneration === sessionGen) {
         setIsLoading(false);
       }
     }
-  }, [addLog, clearTimers, config, transitionPhase]);
+  }, [addLog, clearTimers, config]);
 
   const handleZipSelect = useCallback(async () => {
     setIsLoading(true);
@@ -331,15 +352,26 @@ export default function App() {
   const handleConfirmProcessing = useCallback(async () => {
     if (!scanResult || !plan) return;
 
-    abortControllerRef.current?.abort();
-    clearTimers();
-    const runToken = runGuardRef.current.next();
-    const controller = new AbortController();
-    abortControllerRef.current = controller;
+    const sessionGen = useSessionStore.getState().sessionGeneration;
+    // Enforce canonical transition (preview / cancelled / failed -> processing) BEFORE spawning work
+    const transitioned = useSessionStore
+      .getState()
+      .setSessionPhase("processing", sessionGen);
+    if (!transitioned) {
+      return;
+    }
 
-    transitionPhase("processing");
-    setProgress(0);
+    clearTimers();
+    const controller = useProcessingStore.getState().startProcessing();
+    const runGen = useProcessingStore.getState().runGeneration;
+
+    const plannedWorkTotal =
+      plan.files.filter(
+        (f) => f.action !== "fail" && f.action !== "skip" && f.action !== "merge"
+      ).length + plan.bundles.length;
+
     setProcessedCount(0);
+    setTotalWorkItems(plannedWorkTotal);
     setElapsedTime(0);
     setLogEntries([]);
     startTimeRef.current = Date.now();
@@ -347,184 +379,168 @@ export default function App() {
     addLog("info", "Starting processing...");
 
     intervalRef.current = setInterval(() => {
-      if (runGuardRef.current.isCurrent(runToken)) {
+      if (useProcessingStore.getState().runGeneration === runGen) {
         setElapsedTime(Date.now() - startTimeRef.current);
       }
     }, 100);
 
     try {
-      const processedContents = new Map<string, string | Uint8Array>();
-      const errors: FailedFile[] = [];
+      // Route through @flatpack/core's canonical processFiles pipeline (bundles, chunks, manifest)
+      const memoryWriter = webAdapter.createMemoryWriter();
+      const results: ProcessingResults = await processFiles(scanResult, {
+        config,
+        scanner: webAdapter.getScanner(),
+        writer: memoryWriter,
+        outputConfig: {
+          outputPath: scanResult.root,
+          createZip: true,
+          includeManifest: true,
+          includeStructure: true,
+          copyFailures: true,
+        },
+        signal: controller.signal,
+        onProgress: {
+          onStageChange: (stage) => {
+            if (useProcessingStore.getState().runGeneration === runGen) {
+              useProcessingStore.getState().setPhase(stage, undefined, runGen);
+            }
+          },
+          onPlanReady: (readyPlan) => {
+            if (useSessionStore.getState().sessionGeneration === sessionGen) {
+              useSessionStore.getState().setPlan(readyPlan, sessionGen);
+            }
+          },
+          onProcess: (processed, total, file) => {
+            if (useProcessingStore.getState().runGeneration !== runGen) return;
+            const pct = total > 0 ? Math.round((processed / total) * 100) : 100;
+            setProcessedCount(processed);
+            setTotalWorkItems(total);
+            useProcessingStore.getState().setProgress(pct, file, runGen);
+            addLog("info", `Processed: ${file}`);
+          },
+          onError: (err, file) => {
+            if (useProcessingStore.getState().runGeneration !== runGen) return;
+            addLog("error", file ? `Failed: ${file} - ${err.message}` : `Error: ${err.message}`);
+          },
+        },
+      });
 
-      const filesToProcess = plan.files.filter(
-        (f) => f.action !== "fail" && f.action !== "skip"
-      );
-      const total = filesToProcess.length;
-
-      for (let i = 0; i < filesToProcess.length; i++) {
-        const planned = filesToProcess[i];
-        const file = planned.source;
-
-        if (controller.signal.aborted || !runGuardRef.current.isCurrent(runToken)) {
-          throw new Error("Processing cancelled");
-        }
-
-        setCurrentFile(file.relativePath);
-        setProcessedCount(i);
-        setProgress(total > 0 ? Math.round((i / total) * 100) : 100);
-
-        try {
-          addLog("info", `Processing: ${file.relativePath}`);
-
-          const scanner = webAdapter.getScanner();
-          const content = await scanner.readFile(file.path);
-
-          if (controller.signal.aborted || !runGuardRef.current.isCurrent(runToken)) {
-            throw new Error("Processing cancelled");
-          }
-
-          const converted = await convert(content, file.name, { preserveFormatting: true });
-          if (!converted.success) {
-            throw new Error(converted.error || "Conversion failed");
-          }
-
-          const outputContent = injectMetadata(converted.content, {
-            originalPath: file.relativePath,
-            originalName: file.name,
-            action: planned.action,
-            wordCount: converted.wordCount,
-            processedAt: new Date(),
-          });
-
-          // Use collision-resolved, sanitized outputName from canonical ProcessingPlan
-          const safeOutName = assertSafeRelativePath(planned.outputName, "output filename");
-          processedContents.set(safeOutName, outputContent);
-
-          addLog("success", `Processed: ${file.relativePath}`);
-        } catch (error) {
-          if (controller.signal.aborted || !runGuardRef.current.isCurrent(runToken)) {
-            throw error;
-          }
-          const reason = error instanceof Error ? error.message : "Unknown error";
-          errors.push({ path: file.relativePath, reason });
-          addLog("error", `Failed: ${file.relativePath} - ${reason}`);
-        }
-      }
-
-      if (controller.signal.aborted || !runGuardRef.current.isCurrent(runToken)) {
+      if (
+        controller.signal.aborted ||
+        useProcessingStore.getState().runGeneration !== runGen ||
+        useSessionStore.getState().sessionGeneration !== sessionGen
+      ) {
         return;
       }
 
-      const manifest = {
-        version: "1.0",
-        generated: new Date().toISOString(),
-        source: scanResult.root,
-        files: Array.from(processedContents.keys()),
-        stats: {
-          total,
-          processed: processedContents.size,
-          failed: errors.length,
-        },
-      };
-      processedContents.set(OUTPUT_FILES.MANIFEST, JSON.stringify(manifest, null, 2));
+      const emittedFiles = new Map(memoryWriter.getFiles());
+      const uiFailures: FailedFile[] = results.failures.map((f) => ({
+        path: f.originalPath,
+        reason: f.reason,
+      }));
 
-      const structure = [
-        "# Master Structure",
-        "",
-        `Generated: ${new Date().toISOString()}`,
-        `Source: ${scanResult.root}`,
-        "",
-        "## Files",
-        "",
-        ...Array.from(processedContents.keys())
-          .filter((k) => k !== OUTPUT_FILES.MANIFEST)
-          .map((k) => `- ${k}`),
-        "",
-      ].join("\n");
-      processedContents.set(OUTPUT_FILES.MASTER_STRUCTURE, structure);
+      setOutputFiles(emittedFiles);
+      setFailures(uiFailures);
+      setProcessingDuration(results.duration);
+      useSessionStore.getState().setResults(results, sessionGen);
+      useProcessingStore.getState().setProgress(100, undefined, runGen);
+      useProcessingStore.getState().complete(results.success, runGen);
 
-      setOutputFiles(processedContents);
-      setProgress(100);
-      setProcessedCount(total);
-      setFailures(errors);
-      setProcessingDuration(Date.now() - startTimeRef.current);
-
-      addLog("success", `Processing complete! ${processedContents.size} files generated.`);
+      addLog("success", `Processing complete! ${emittedFiles.size} files generated.`);
 
       clearTimers();
       timeoutRef.current = setTimeout(() => {
-        if (runGuardRef.current.isCurrent(runToken)) {
-          transitionPhase("results");
+        if (
+          useProcessingStore.getState().runGeneration === runGen &&
+          useSessionStore.getState().sessionGeneration === sessionGen
+        ) {
+          useSessionStore.getState().setSessionPhase("results", sessionGen);
         }
       }, 500);
     } catch (error) {
       clearTimers();
-      if (!runGuardRef.current.isCurrent(runToken)) return;
-      addLog("error", `Processing failed: ${error instanceof Error ? error.message : "Unknown error"}`);
-      transitionPhase(controller.signal.aborted ? "cancelled" : "failed");
+      if (
+        useProcessingStore.getState().runGeneration !== runGen ||
+        useSessionStore.getState().sessionGeneration !== sessionGen
+      ) {
+        return;
+      }
+      if (controller.signal.aborted) {
+        addLog("info", "Processing cancelled");
+        useSessionStore.getState().setSessionPhase("cancelled", sessionGen);
+      } else {
+        addLog(
+          "error",
+          `Processing failed: ${error instanceof Error ? error.message : "Unknown error"}`
+        );
+        useProcessingStore.getState().complete(false, runGen);
+        useSessionStore.getState().setSessionPhase("failed", sessionGen);
+      }
     }
-  }, [scanResult, plan, addLog, clearTimers, transitionPhase]);
+  }, [scanResult, plan, config, addLog, clearTimers]);
 
   const handleCancelInput = useCallback(() => {
-    runGuardRef.current.next();
-    abortControllerRef.current?.abort();
     clearTimers();
-    transitionPhase("input");
+    useProcessingStore.getState().reset();
+    useSessionStore.getState().resetSession();
     setScanResult(null);
-    setPlan(null);
     setPreviewFiles([]);
     setPreviewStats(null);
     setWarnings([]);
-  }, [clearTimers, transitionPhase]);
+  }, [clearTimers]);
 
   const handleCancelProcessing = useCallback(() => {
-    runGuardRef.current.next();
-    abortControllerRef.current?.abort();
     clearTimers();
-    transitionPhase("cancelled");
-  }, [clearTimers, transitionPhase]);
+    const sessionGen = useSessionStore.getState().sessionGeneration;
+    useProcessingStore.getState().cancel();
+    useSessionStore.getState().setSessionPhase("cancelled", sessionGen);
+  }, [clearTimers]);
 
   const handleErrorAction = useCallback((_action: ErrorAction) => {
     // Error prompt acknowledgement
   }, []);
 
   const handleStartOver = useCallback(() => {
-    runGuardRef.current.next();
-    abortControllerRef.current?.abort();
     clearTimers();
-    transitionPhase("input");
-    setProgress(0);
+    useProcessingStore.getState().reset();
+    useSessionStore.getState().resetSession();
     setProcessedCount(0);
+    setTotalWorkItems(0);
     setElapsedTime(0);
     setLogEntries([]);
-    setCurrentFile(null);
     setScanResult(null);
-    setPlan(null);
     setPreviewFiles([]);
     setPreviewStats(null);
     setWarnings([]);
     setFailures([]);
     setOutputFiles(new Map());
     setProcessingDuration(0);
-  }, [clearTimers, transitionPhase]);
+  }, [clearTimers]);
 
   const handleDownloadZip = useCallback(async () => {
     if (outputFiles.size === 0) return;
     await webAdapter.downloadAsZip(outputFiles, "flatpack-output.zip");
   }, [outputFiles]);
 
+  const manifestSummary = processingResults?.manifest.summary;
   const resultsStats: ResultsStats = {
-    success: Math.max(0, outputFiles.size - 2),
+    success: manifestSummary
+      ? manifestSummary.passedThrough +
+        manifestSummary.converted +
+        manifestSummary.chunked +
+        manifestSummary.merged +
+        manifestSummary.ocrd
+      : Math.max(0, outputFiles.size - 2),
     warnings: warnings.length,
     failures: failures.length,
-    totalFiles: previewStats?.totalFiles || 0,
-    outputSources: outputFiles.size,
-    totalSize: previewStats?.totalSize || 0,
-    totalWords: previewStats?.totalWords || 0,
+    totalFiles: manifestSummary?.totalInputFiles ?? previewStats?.totalFiles ?? 0,
+    outputSources: manifestSummary?.totalOutputFiles ?? outputFiles.size,
+    totalSize: previewStats?.totalSize ?? 0,
+    totalWords: manifestSummary?.totalWordCount ?? previewStats?.totalWords ?? 0,
     duration: processingDuration,
   };
 
-  const phase: AppPhase = toAppPhase(sessionPhase);
+  const phase: AppPhase = toAppPhase(sessionPhase, previewStats !== null);
 
   const renderPhase = () => {
     switch (phase) {
@@ -552,7 +568,7 @@ export default function App() {
             stage={progress >= 100 ? "complete" : "processing"}
             progress={progress}
             processedCount={processedCount}
-            totalCount={plan?.files.filter((f) => f.action !== "fail" && f.action !== "skip").length || 0}
+            totalCount={totalWorkItems}
             elapsedTime={elapsedTime}
             currentFile={currentFile}
             currentAction="convert"
@@ -568,7 +584,9 @@ export default function App() {
             stats={resultsStats}
             actions={previewStats?.actions || { keep: 0, convert: 0, merge: 0, chunk: 0, ocr: 0 }}
             failures={failures}
-            manifest={{ version: "1.0", files: outputFiles.size }}
+            manifest={
+              processingResults?.manifest ?? { version: "1.0", files: outputFiles.size }
+            }
             onDownloadZip={handleDownloadZip}
             onStartOver={handleStartOver}
             isDesktop={false}

@@ -3,7 +3,8 @@ open Lake DSL
 
 package FlatpackTables where
   leanOptions := #[
-    ⟨`autoImplicit, false⟩
+    ⟨`autoImplicit, false⟩,
+    ⟨`warningAsError, true⟩
   ]
 
 @[default_target]

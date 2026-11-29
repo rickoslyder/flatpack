@@ -43,6 +43,33 @@ test("TS AST ratchet catches explicit any, eval, Function, dangerouslySetInnerHT
   assert.equal(vTsx[0].rule, "no-unsafe-html");
 });
 
+test("TS AST ratchet blocks ALL indirect/computed/shorthand eval, Function, and HTML injection bypasses", () => {
+  const bypassCases = [
+    ['window["eval"]("1+1")', "no-dynamic-code-exec"],
+    ['globalThis["eval"]("1+1")', "no-dynamic-code-exec"],
+    ['(0, eval)("1+1")', "no-dynamic-code-exec"],
+    ['(eval)("1+1")', "no-dynamic-code-exec"],
+    ['const e = eval; e("1+1")', "no-dynamic-code-exec"],
+    ['const F = Function; new F("return 1")', "no-dynamic-code-exec"],
+    ['new globalThis["Function"]("return 1")', "no-dynamic-code-exec"],
+    ['const { eval: ev } = globalThis; ev("1")', "no-dynamic-code-exec"],
+    ['const p = { ["dangerouslySetInnerHTML"]: { __html: "x" } }', "no-unsafe-html"],
+    ['const dangerouslySetInnerHTML = { __html: "x" }; const p = { dangerouslySetInnerHTML }', "no-unsafe-html"],
+    ['el[`innerHTML`] = "<b>x</b>"', "no-unsafe-html"],
+    ['el.outerHTML = "<b>x</b>"', "no-unsafe-html"],
+    ['el.insertAdjacentHTML("beforeend", "<b>x</b>")', "no-unsafe-html"],
+    ['document.write("<b>x</b>")', "no-unsafe-html"],
+  ];
+
+  for (const [snippet, expectedRule] of bypassCases) {
+    const violations = analyzeTypeScriptAst(snippet, "bypass.ts");
+    assert.ok(
+      violations.some((v) => v.rule === expectedRule),
+      `Expected ${expectedRule} violation for snippet: ${snippet}, got ${JSON.stringify(violations)}`
+    );
+  }
+});
+
 test("Lean lexer ignores comments, plain/raw strings, and char literals but catches s! interpolations", () => {
   const safeLean = `
     -- sorry axiom native_decide
@@ -102,6 +129,29 @@ test("Lean lexer ignores comments, plain/raw strings, and char literals but catc
   assert.ok(advViolations.some((v) => v.detail.includes("sorry")));
   assert.ok(advViolations.some((v) => v.detail.includes("native_decide")));
   assert.ok(advViolations.some((v) => v.detail.includes("sorryAx")));
+
+  // Finding #10 regressions: admit, opaque, unsafe, implemented_by, extern, example,
+  // and whitespace/comment between `<ident>!` and `"..."` (e.g. `s! "{(by sorry : Nat)}"`)
+  const finding10Lean = `
+    theorem badAdmit : False := by admit
+    opaque badOpaque : Nat := 0
+    unsafe def badUnsafe : Nat := 0
+    @[implemented_by badImpl] def badImplDecl : Nat := 0
+    @[extern "c_fn"] def badExtern : Nat := 0
+    example : True := trivial
+    def wsS := s! "{(by sorry : Nat)}"
+    def wsF := f! "{(by admit : Nat)}"
+    def commentM := m! /- trivia -/ "{(by native_decide : Bool)}"
+  `;
+  const f10Violations = checkLeanSource(finding10Lean, "Finding10.lean");
+  const f10Details = f10Violations.map((v) => v.detail);
+  assert.equal(f10Violations.length, 9, `Expected 9 violations, got: ${JSON.stringify(f10Details)}`);
+  for (const tok of ["admit", "opaque", "unsafe", "implemented_by", "extern", "example", "sorry", "native_decide"]) {
+    assert.ok(
+      f10Details.some((d) => d.includes(tok)),
+      `Expected Lean violation for token ${tok}, got: ${JSON.stringify(f10Details)}`
+    );
+  }
 });
 
 test("Hardcoded home path detector catches /home/... and /Users/...", () => {

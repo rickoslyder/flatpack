@@ -132,6 +132,84 @@ export function calculateBundles(
     if (reduction >= reductionNeeded) break;
   }
 
+  // Pass 2: Deterministic cross-folder fallback bundling for single-file folders
+  // (or remaining unbundled files) when per-folder bundling alone cannot satisfy safeTarget.
+  if (reduction < reductionNeeded) {
+    const remainingEligible = processableFiles
+      .filter((f) => !bundledFilePaths.has(f.relativePath) && f.wordCount <= maxWords)
+      .sort((a, b) => {
+        const depthA = getPathDepth(a.relativePath);
+        const depthB = getPathDepth(b.relativePath);
+        if (depthB !== depthA) return depthB - depthA;
+        return a.relativePath.localeCompare(b.relativePath);
+      });
+
+    let batch: AnalyzedFile[] = [];
+    let batchWords = 0;
+    let fallbackIdx = 0;
+
+    const flushFallbackBatch = () => {
+      if (batch.length < minFiles) {
+        batch = [];
+        batchWords = 0;
+        return;
+      }
+      fallbackIdx++;
+      const commonDir = findCommonDirectoryPrefix(batch);
+      const bundlePath = commonDir
+        ? `${commonDir}/combined_part${fallbackIdx}`
+        : `combined_part${fallbackIdx}`;
+      const depth = commonDir ? getPathDepth(`${commonDir}/dummy`) : 0;
+
+      foldersToBundle.push({
+        path: bundlePath,
+        depth,
+        files: batch,
+        totalWords: batchWords,
+        priority: 0,
+      });
+      for (const file of batch) {
+        bundledFilePaths.add(file.relativePath);
+      }
+      reduction += batch.length - 1;
+      batch = [];
+      batchWords = 0;
+    };
+
+    for (const file of remainingEligible) {
+      if (reduction >= reductionNeeded) break;
+      const stillNeeded = reductionNeeded - reduction;
+      const batchCap = Math.min(
+        PROCESSING_LIMITS.MAX_FILES_PER_BUNDLE,
+        Math.max(minFiles, stillNeeded + 1)
+      );
+
+      if (
+        batch.length >= batchCap ||
+        (batchWords + file.wordCount > maxWords && batch.length > 0)
+      ) {
+        flushFallbackBatch();
+        if (reduction >= reductionNeeded) break;
+      }
+
+      batch.push(file);
+      batchWords += file.wordCount;
+
+      const updatedStillNeeded = reductionNeeded - reduction;
+      const updatedBatchCap = Math.min(
+        PROCESSING_LIMITS.MAX_FILES_PER_BUNDLE,
+        Math.max(minFiles, updatedStillNeeded + 1)
+      );
+      if (batch.length >= updatedBatchCap) {
+        flushFallbackBatch();
+      }
+    }
+
+    if (reduction < reductionNeeded) {
+      flushFallbackBatch();
+    }
+  }
+
   // Remaining files stay individual
   const individualFiles = processableFiles.filter(
     (f) => !bundledFilePaths.has(f.relativePath)
@@ -145,6 +223,27 @@ export function calculateBundles(
     estimatedSourceCount,
     sourceReduction: reduction,
   };
+}
+
+/**
+ * Find the longest common directory prefix shared by all files in a batch.
+ */
+function findCommonDirectoryPrefix(files: AnalyzedFile[]): string {
+  if (files.length === 0) return "";
+  let prefixParts = getDirectory(files[0]!.relativePath).split("/").filter(Boolean);
+  for (let i = 1; i < files.length && prefixParts.length > 0; i++) {
+    const dirParts = getDirectory(files[i]!.relativePath).split("/").filter(Boolean);
+    let commonLen = 0;
+    while (
+      commonLen < prefixParts.length &&
+      commonLen < dirParts.length &&
+      prefixParts[commonLen] === dirParts[commonLen]
+    ) {
+      commonLen++;
+    }
+    prefixParts = prefixParts.slice(0, commonLen);
+  }
+  return prefixParts.join("/");
 }
 
 /**
@@ -260,6 +359,7 @@ export function optimizeBundlingPlan(
       : PROCESSING_LIMITS.CHUNK_THRESHOLD;
 
   const optimizedBundles: BundleCandidate[] = [];
+  const usedPaths = new Set<string>();
 
   // Group by parent folder deterministically
   const byParent = new Map<string, BundleCandidate[]>();
@@ -290,8 +390,14 @@ export function optimizeBundlingPlan(
       if (mergedCount > 1) {
         groupIndex++;
         const basePath = parent || "root";
-        current.path = groupIndex === 1 ? basePath : `${basePath}_group${groupIndex}`;
+        let candidatePath = groupIndex === 1 ? basePath : `${basePath}_group${groupIndex}`;
+        while (usedPaths.has(candidatePath.toLowerCase())) {
+          groupIndex++;
+          candidatePath = `${basePath}_group${groupIndex}`;
+        }
+        current.path = candidatePath;
       }
+      usedPaths.add(current.path.toLowerCase());
       optimizedBundles.push(current);
     };
 

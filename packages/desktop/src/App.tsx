@@ -1,7 +1,8 @@
 /**
  * Main Flatpack Desktop Application
- * Hardened with monotonic run-generation guards, canonical phase transitions,
- * and complete timer/abort teardown on cancel, reset, and unmount.
+ * Wired to hardened @flatpack/ui Zustand stores (useSessionStore, useProcessingStore)
+ * with monotonic run-generation guards, canonical phase transitions (including
+ * retry after cancel/failure), and complete timer/abort teardown on unmount.
  */
 
 import { useState, useCallback, useEffect, useRef } from "react";
@@ -13,6 +14,8 @@ import {
   PreviewPhase,
   ProcessingPhaseView,
   ResultsPhase,
+  useSessionStore,
+  useProcessingStore,
   type AppPhase,
   type PreviewFileNode,
   type PreviewStats,
@@ -22,12 +25,7 @@ import {
   type ResultsStats,
   type FailedFile,
 } from "@flatpack/ui";
-import {
-  canTransitionSessionPhase,
-  createMonotonicGenerationGuard,
-  TIER_LIMITS,
-  type SessionPhase,
-} from "@flatpack/core";
+import { TIER_LIMITS, type SessionPhase } from "@flatpack/core";
 import { tauriAdapter } from "./tauri-adapter";
 
 function buildPreviewTree(
@@ -86,15 +84,16 @@ const EMPTY_PREVIEW_STATS: PreviewStats = {
   actions: { keep: 0, convert: 0, merge: 0, chunk: 0, ocr: 0, fail: 0 },
 };
 
-function toAppPhase(sessionPhase: SessionPhase): AppPhase {
+function toAppPhase(sessionPhase: SessionPhase, hasSelection: boolean): AppPhase {
   switch (sessionPhase) {
     case "input":
     case "scanning":
       return "input";
     case "preview":
+      return "preview";
     case "cancelled":
     case "failed":
-      return "preview";
+      return hasSelection ? "preview" : "input";
     case "processing":
       return "processing";
     case "results":
@@ -103,21 +102,20 @@ function toAppPhase(sessionPhase: SessionPhase): AppPhase {
 }
 
 export default function App() {
-  const [sessionPhase, setSessionPhase] = useState<SessionPhase>("input");
+  const sessionPhase = useSessionStore((s) => s.phase);
+  const progress = useProcessingStore((s) => s.progress);
+  const currentFile = useProcessingStore((s) => s.currentFile);
+
   const [isLoading, setIsLoading] = useState(false);
   const [logEntries, setLogEntries] = useState<LogEntry[]>([]);
-  const [progress, setProgress] = useState(0);
   const [processedCount, setProcessedCount] = useState(0);
   const [elapsedTime, setElapsedTime] = useState(0);
-  const [currentFile, setCurrentFile] = useState<string | null>(null);
 
   const [previewFiles, setPreviewFiles] = useState<PreviewFileNode[]>([]);
   const [previewStats, setPreviewStats] = useState<PreviewStats>(EMPTY_PREVIEW_STATS);
   const [warnings, setWarnings] = useState<Warning[]>([]);
   const [selectedPath, setSelectedPath] = useState<string>("");
 
-  const runGuardRef = useRef(createMonotonicGenerationGuard());
-  const abortControllerRef = useRef<AbortController | null>(null);
   const intervalRef = useRef<ReturnType<typeof setInterval> | null>(null);
   const timeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
@@ -132,45 +130,48 @@ export default function App() {
     }
   }, []);
 
-  const transitionPhase = useCallback((next: SessionPhase) => {
-    setSessionPhase((prev) =>
-      prev === next || canTransitionSessionPhase(prev, next) ? next : prev
-    );
-  }, []);
-
   // Load config on mount and tear down active timers/runs on unmount
   useEffect(() => {
     invoke("load_config").catch(console.error);
-    const guard = runGuardRef.current;
     return () => {
-      guard.next();
-      abortControllerRef.current?.abort();
       clearTimers();
+      useProcessingStore.getState().reset();
     };
   }, [clearTimers]);
 
   const handleFolderSelect = useCallback(async () => {
-    abortControllerRef.current?.abort();
     clearTimers();
-    const runToken = runGuardRef.current.next();
-    const controller = new AbortController();
-    abortControllerRef.current = controller;
+    const controller = useProcessingStore.getState().startProcessing();
+    const runGen = useProcessingStore.getState().runGeneration;
+
+    useSessionStore.getState().resetSession();
+    const sessionGen = useSessionStore.getState().sessionGeneration;
+    useSessionStore.getState().setSessionPhase("scanning", sessionGen);
 
     setIsLoading(true);
-    transitionPhase("scanning");
 
     try {
       const result = await tauriAdapter.selectFolder({
         title: "Select folder to process",
       });
-      if (!runGuardRef.current.isCurrent(runToken)) return;
+      if (
+        useProcessingStore.getState().runGeneration !== runGen ||
+        useSessionStore.getState().sessionGeneration !== sessionGen
+      ) {
+        return;
+      }
 
       if (result) {
         setSelectedPath(result.path);
 
         const scanner = tauriAdapter.getScanner();
         const scanResult = await scanner.scan(result.path, { signal: controller.signal });
-        if (!runGuardRef.current.isCurrent(runToken)) return;
+        if (
+          useProcessingStore.getState().runGeneration !== runGen ||
+          useSessionStore.getState().sessionGeneration !== sessionGen
+        ) {
+          return;
+        }
 
         const tree = buildPreviewTree(scanResult.files);
         setPreviewFiles(tree);
@@ -195,35 +196,51 @@ export default function App() {
         });
 
         setWarnings([]);
-        transitionPhase("preview");
+        useProcessingStore.getState().reset();
+        useSessionStore.getState().setSessionPhase("preview", sessionGen);
       } else {
-        transitionPhase("input");
+        useProcessingStore.getState().reset();
+        useSessionStore.getState().setSessionPhase("input", sessionGen);
       }
     } catch (error) {
-      if (!runGuardRef.current.isCurrent(runToken)) return;
+      if (
+        useProcessingStore.getState().runGeneration !== runGen ||
+        useSessionStore.getState().sessionGeneration !== sessionGen
+      ) {
+        return;
+      }
       console.error("Failed to select folder:", error);
-      transitionPhase("input");
+      useProcessingStore.getState().reset();
+      useSessionStore.getState().setSessionPhase("input", sessionGen);
     } finally {
-      if (runGuardRef.current.isCurrent(runToken)) {
+      if (useSessionStore.getState().sessionGeneration === sessionGen) {
         setIsLoading(false);
       }
     }
-  }, [clearTimers, transitionPhase]);
+  }, [clearTimers]);
 
   const handleZipSelect = useCallback(async () => {
-    abortControllerRef.current?.abort();
     clearTimers();
-    const runToken = runGuardRef.current.next();
+    useProcessingStore.getState().startProcessing();
+    const runGen = useProcessingStore.getState().runGeneration;
+
+    useSessionStore.getState().resetSession();
+    const sessionGen = useSessionStore.getState().sessionGeneration;
+    useSessionStore.getState().setSessionPhase("scanning", sessionGen);
 
     setIsLoading(true);
-    transitionPhase("scanning");
 
     try {
       const results = await tauriAdapter.selectFiles({
         title: "Select ZIP archive",
         filters: [{ name: "ZIP Archives", extensions: ["zip"] }],
       });
-      if (!runGuardRef.current.isCurrent(runToken)) return;
+      if (
+        useProcessingStore.getState().runGeneration !== runGen ||
+        useSessionStore.getState().sessionGeneration !== sessionGen
+      ) {
+        return;
+      }
 
       if (results && results.length > 0) {
         const zipPath = results[0].path;
@@ -256,28 +273,46 @@ export default function App() {
           },
         ]);
 
-        transitionPhase("preview");
+        useProcessingStore.getState().reset();
+        useSessionStore.getState().setSessionPhase("preview", sessionGen);
       } else {
-        transitionPhase("input");
+        useProcessingStore.getState().reset();
+        useSessionStore.getState().setSessionPhase("input", sessionGen);
       }
     } catch (error) {
-      if (!runGuardRef.current.isCurrent(runToken)) return;
+      if (
+        useProcessingStore.getState().runGeneration !== runGen ||
+        useSessionStore.getState().sessionGeneration !== sessionGen
+      ) {
+        return;
+      }
       console.error("Failed to select ZIP:", error);
-      transitionPhase("input");
+      useProcessingStore.getState().reset();
+      useSessionStore.getState().setSessionPhase("input", sessionGen);
     } finally {
-      if (runGuardRef.current.isCurrent(runToken)) {
+      if (useSessionStore.getState().sessionGeneration === sessionGen) {
         setIsLoading(false);
       }
     }
-  }, [clearTimers, transitionPhase]);
+  }, [clearTimers]);
 
   const handleConfirmProcessing = useCallback(async () => {
-    abortControllerRef.current?.abort();
-    clearTimers();
-    const runToken = runGuardRef.current.next();
+    if (!selectedPath) return;
 
-    transitionPhase("processing");
-    setProgress(0);
+    const sessionGen = useSessionStore.getState().sessionGeneration;
+    // Enforce canonical transition (preview / cancelled / failed -> processing) BEFORE spawning work
+    const transitioned = useSessionStore
+      .getState()
+      .setSessionPhase("processing", sessionGen);
+    if (!transitioned) {
+      return;
+    }
+
+    clearTimers();
+    useProcessingStore.getState().startProcessing();
+    const runGen = useProcessingStore.getState().runGeneration;
+    useProcessingStore.getState().setPhase("processing", "Processing files...", runGen);
+
     setProcessedCount(0);
     setElapsedTime(0);
     setLogEntries([
@@ -294,7 +329,10 @@ export default function App() {
     const startTime = Date.now();
 
     intervalRef.current = setInterval(() => {
-      if (!runGuardRef.current.isCurrent(runToken)) {
+      if (
+        useProcessingStore.getState().runGeneration !== runGen ||
+        useSessionStore.getState().sessionGeneration !== sessionGen
+      ) {
         clearTimers();
         return;
       }
@@ -302,14 +340,14 @@ export default function App() {
       currentProgress += 15;
       if (currentProgress > 100) currentProgress = 100;
 
-      setProgress(currentProgress);
-      setProcessedCount(Math.floor((currentProgress / 100) * totalFiles));
-      setElapsedTime(Date.now() - startTime);
-      setCurrentFile(
+      const fileLabel =
         currentProgress < 100
           ? `Processing file ${Math.floor((currentProgress / 100) * totalFiles) + 1}...`
-          : null
-      );
+          : undefined;
+
+      useProcessingStore.getState().setProgress(currentProgress, fileLabel, runGen);
+      setProcessedCount(Math.floor((currentProgress / 100) * totalFiles));
+      setElapsedTime(Date.now() - startTime);
 
       setLogEntries((prev) => [
         ...prev,
@@ -326,52 +364,52 @@ export default function App() {
 
       if (currentProgress >= 100) {
         clearTimers();
+        useProcessingStore.getState().complete(true, runGen);
         timeoutRef.current = setTimeout(() => {
-          if (runGuardRef.current.isCurrent(runToken)) {
-            transitionPhase("results");
+          if (
+            useProcessingStore.getState().runGeneration === runGen &&
+            useSessionStore.getState().sessionGeneration === sessionGen
+          ) {
+            useSessionStore.getState().setSessionPhase("results", sessionGen);
           }
         }, 500);
       }
     }, 500);
-  }, [selectedPath, previewStats.totalFiles, clearTimers, transitionPhase]);
+  }, [selectedPath, previewStats.totalFiles, clearTimers]);
 
   const handleCancelInput = useCallback(() => {
-    runGuardRef.current.next();
-    abortControllerRef.current?.abort();
     clearTimers();
-    transitionPhase("input");
+    useProcessingStore.getState().reset();
+    useSessionStore.getState().resetSession();
     setPreviewFiles([]);
     setPreviewStats(EMPTY_PREVIEW_STATS);
     setWarnings([]);
     setSelectedPath("");
-  }, [clearTimers, transitionPhase]);
+  }, [clearTimers]);
 
   const handleCancelProcessing = useCallback(() => {
-    runGuardRef.current.next();
-    abortControllerRef.current?.abort();
     clearTimers();
-    transitionPhase("cancelled");
-  }, [clearTimers, transitionPhase]);
+    const sessionGen = useSessionStore.getState().sessionGeneration;
+    useProcessingStore.getState().cancel();
+    useSessionStore.getState().setSessionPhase("cancelled", sessionGen);
+  }, [clearTimers]);
 
   const handleErrorAction = useCallback((_action: ErrorAction) => {
     // Error prompt acknowledgement
   }, []);
 
   const handleStartOver = useCallback(() => {
-    runGuardRef.current.next();
-    abortControllerRef.current?.abort();
     clearTimers();
-    transitionPhase("input");
-    setProgress(0);
+    useProcessingStore.getState().reset();
+    useSessionStore.getState().resetSession();
     setProcessedCount(0);
     setElapsedTime(0);
     setLogEntries([]);
-    setCurrentFile(null);
     setPreviewFiles([]);
     setPreviewStats(EMPTY_PREVIEW_STATS);
     setWarnings([]);
     setSelectedPath("");
-  }, [clearTimers, transitionPhase]);
+  }, [clearTimers]);
 
   const handleOpenFolder = useCallback(async () => {
     console.log("Opening folder:", selectedPath);
@@ -401,7 +439,7 @@ export default function App() {
   };
 
   const failures: FailedFile[] = [];
-  const phase: AppPhase = toAppPhase(sessionPhase);
+  const phase: AppPhase = toAppPhase(sessionPhase, Boolean(selectedPath));
 
   const renderPhase = () => {
     switch (phase) {

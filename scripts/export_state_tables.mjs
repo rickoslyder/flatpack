@@ -190,8 +190,7 @@ function generateLeanSource() {
 
   // 4. File Classification & Converter Routing Policy
   sections.push(renderEnum("FileTier", tables.FILE_TIERS, "allFileTiers"));
-  const fileActions = ["keep", "convert", "chunk", "merge", "ocr", "skip", "fail"];
-  sections.push(renderEnum("FileAction", fileActions, "allFileActions"));
+  sections.push(renderEnum("FileAction", tables.FILE_ACTIONS, "allFileActions"));
   sections.push(renderEnum("ConverterKind", tables.CONVERTER_KINDS, "allConverterKinds"));
 
   sections.push(

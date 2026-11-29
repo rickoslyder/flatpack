@@ -6,7 +6,13 @@
 import type { ConversionResult, ConversionOptions, ConversionMetadata } from "./base-converter.js";
 import { successResult, failureResult } from "./base-converter.js";
 import { CANONICAL_ZIP_SAFETY_LIMITS } from "../state/index.js";
-import { assertSafeZipArchive, countWords, isZipBuffer } from "../utils/index.js";
+import {
+  assertSafeZipArchive,
+  countWords,
+  hasZipEocdSignature,
+  isOle2Buffer,
+  isZipBuffer,
+} from "../utils/index.js";
 
 interface WorkBook {
   SheetNames: string[];
@@ -36,7 +42,7 @@ interface XLSXModule {
  */
 export async function convertXlsx(
   content: Uint8Array,
-  _filename: string,
+  filename: string,
   options?: ConversionOptions
 ): Promise<ConversionResult> {
   try {
@@ -46,7 +52,12 @@ export async function convertXlsx(
       );
     }
 
-    if (isZipBuffer(content)) {
+    const isXlsxExtension = filename.toLowerCase().endsWith(".xlsx");
+    const looksLikeZip = isZipBuffer(content) || hasZipEocdSignature(content);
+    // Always enforce ZIP safety (including rejecting SFX preambles and spoofed bombs)
+    // for .xlsx files or any payload carrying a ZIP signature/EOCD. Only legacy
+    // OLE2/CFB .xls files without any ZIP EOCD bypass ZIP inspection.
+    if (looksLikeZip || isXlsxExtension || !isOle2Buffer(content)) {
       assertSafeZipArchive(content);
     }
 

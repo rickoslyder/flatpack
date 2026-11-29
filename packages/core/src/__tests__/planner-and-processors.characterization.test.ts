@@ -222,7 +222,7 @@ describe("Phase 1 Characterization: flattener", () => {
     expect(isValidFilename("good_file.md")).toBe(true);
     expect(isValidFilename("CON.txt")).toBe(false);
     expect(isValidFilename("bad:file.md")).toBe(false);
-    expect(sanitizeFilename("bad:file?.md")).toBe("bad_file_.md");
+    expect(sanitizeFilename("bad:file?.md")).toBe("bad_file.md");
   });
 });
 

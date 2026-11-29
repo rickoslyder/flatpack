@@ -48,7 +48,7 @@ export function flattenFilePath(
       PROCESSING_LIMITS.MAX_FILENAME_BYTES
     )
   );
-  const outputExtension = options?.outputExtension || ".md";
+  const outputExtension = options?.outputExtension ?? ".md";
 
   // Normalize and flatten the path (strips traversal, drive letters, NUL bytes)
   const normalized = normalizePath(relativePath);
@@ -56,7 +56,7 @@ export function flattenFilePath(
 
   if (!flattened) {
     flattened = `unnamed${outputExtension}`;
-  } else {
+  } else if (outputExtension.length > 0) {
     // Replace extension if needed
     const currentExt = getExtension(flattened);
     const desiredExt = outputExtension.replace(/^\./, "").toLowerCase();
@@ -125,22 +125,52 @@ export function generateChunkNames(
   options?: FlattenOptions
 ): string[] {
   const separator = PATH_SEPARATORS[options?.separator || "underscore"];
-  const outputExtension = options?.outputExtension || ".md";
+  const outputExtension = options?.outputExtension ?? ".md";
+  const maxBytes = Math.max(
+    16,
+    Math.min(
+      options?.maxLength ?? PROCESSING_LIMITS.MAX_FILENAME_BYTES,
+      PROCESSING_LIMITS.MAX_FILENAME_BYTES
+    )
+  );
   const count = Math.max(1, Math.floor(chunkCount));
 
   // Get base without extension
-  const safeBase = sanitizeOutputFilename(baseName, separator);
+  const safeBase = sanitizeOutputFilename(baseName, separator, maxBytes);
   const ext = getExtension(safeBase);
   const base = ext ? safeBase.slice(0, -(ext.length + 1)) : safeBase;
 
-  // Generate names with padding for sorting
+  const cleanExt = outputExtension
+    ? `.${outputExtension.replace(/^\.+/, "").replace(/[<>:"/\\|?*\s.]/g, "")}`
+    : "";
+  const normalizedExt = cleanExt === "." ? "" : cleanExt;
+
+  // Generate distinct names with padding, truncating base BEFORE appending _PartN
   const padLength = String(count).length;
   const names: string[] = [];
 
   for (let i = 1; i <= count; i++) {
     const partNum = String(i).padStart(padLength, "0");
+    const partTag = `${separator}Part${partNum}`;
+    const extBytes = utf8ByteLength(normalizedExt);
+    const tagBytes = utf8ByteLength(partTag);
+    const activeExt =
+      tagBytes + extBytes + 1 <= maxBytes ? normalizedExt : "";
+    const budget = Math.max(
+      1,
+      maxBytes - tagBytes - utf8ByteLength(activeExt)
+    );
+    let trimmedBase = truncateToUtf8Bytes(base, budget).replace(/[\s.]+$/g, "");
+    if (!trimmedBase) {
+      trimmedBase = "file";
+    }
+    if (isWindowsReservedName(trimmedBase)) {
+      trimmedBase =
+        truncateToUtf8Bytes(`${separator}${trimmedBase}`, budget).replace(/[\s.]+$/g, "") ||
+        "file";
+    }
     names.push(
-      sanitizeOutputFilename(`${base}${separator}Part${partNum}${outputExtension}`, separator)
+      sanitizeOutputFilename(`${trimmedBase}${partTag}${activeExt}`, separator, maxBytes)
     );
   }
 
@@ -155,7 +185,7 @@ export function generateBundleName(
   options?: FlattenOptions
 ): string {
   const separator = PATH_SEPARATORS[options?.separator || "underscore"];
-  const outputExtension = options?.outputExtension || ".md";
+  const outputExtension = options?.outputExtension ?? ".md";
 
   const normalized = normalizePath(folderPath);
   const parts = normalized
@@ -209,42 +239,10 @@ export function isValidFilename(filename: string): boolean {
 }
 
 /**
- * Sanitize a filename for cross-platform compatibility
+ * Sanitize a filename for cross-platform compatibility.
+ * Delegates directly to canonical `sanitizeOutputFilename` so all length,
+ * trailing-dot/space, surrogate-pair, and Windows reserved-name guarantees hold.
  */
 export function sanitizeFilename(filename: string): string {
-  // Strip NUL and control characters
-  // eslint-disable-next-line no-control-regex
-  let sanitized = filename.replace(/[\x00-\x1f\x7f]+/g, "");
-
-  // Replace forbidden characters
-  sanitized = sanitized.replace(/[<>:"/\\|?*]/g, "_");
-
-  // Collapse multiple underscores
-  sanitized = sanitized.replace(/_+/g, "_");
-
-  // Trim spaces and dots from ends
-  sanitized = sanitized.replace(/^[\s.]+|[\s.]+$/g, "");
-
-  if (!sanitized) {
-    return "unnamed";
-  }
-
-  // Escape Windows reserved names
-  if (isWindowsReservedName(sanitized)) {
-    sanitized = `_${sanitized}`;
-  }
-
-  // Enforce 255 UTF-8 byte ceiling preserving extension
-  if (utf8ByteLength(sanitized) > PROCESSING_LIMITS.MAX_FILENAME_BYTES) {
-    const ext = getExtension(sanitized);
-    if (ext && utf8ByteLength(ext) + 1 < PROCESSING_LIMITS.MAX_FILENAME_BYTES) {
-      const budget = PROCESSING_LIMITS.MAX_FILENAME_BYTES - utf8ByteLength(ext) - 1;
-      const base = truncateToUtf8Bytes(sanitized.slice(0, -(ext.length + 1)), budget).replace(/[\s.]+$/g, "");
-      sanitized = `${base || "unnamed"}.${ext}`;
-    } else {
-      sanitized = truncateToUtf8Bytes(sanitized, PROCESSING_LIMITS.MAX_FILENAME_BYTES);
-    }
-  }
-
-  return sanitized;
+  return sanitizeOutputFilename(filename, "_");
 }

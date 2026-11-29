@@ -6,6 +6,7 @@
  */
 
 import { invoke } from "@tauri-apps/api/core";
+import { tempDir, join } from "@tauri-apps/api/path";
 import { open, save } from "@tauri-apps/plugin-dialog";
 import type {
   PlatformAdapter,
@@ -35,6 +36,8 @@ import {
   shouldAbort,
   assertSafeRelativePath,
   assertSafeZipEntryPath,
+  hasUnsafeControlChars,
+  FlatpackError,
   generateId,
   CANONICAL_ZIP_SAFETY_LIMITS,
 } from "@flatpack/core";
@@ -87,12 +90,38 @@ interface RustPdfInfo {
   fileSize: number;
 }
 
-function makeTempPdfPath(prefix: string): string {
+function assertSafeTargetPath(targetPath: string, label: string = "target path"): string {
+  if (!targetPath || targetPath.trim().length === 0 || hasUnsafeControlChars(targetPath)) {
+    throw new FlatpackError(
+      `Unsafe ${label}: empty or contains control characters`,
+      "PERMISSION_DENIED",
+      "error",
+      targetPath
+    );
+  }
+  const segments = targetPath.replace(/\\/g, "/").split("/");
+  if (segments.includes("..")) {
+    throw new FlatpackError(
+      `Unsafe ${label}: path traversal segment ".." is forbidden`,
+      "PERMISSION_DENIED",
+      "error",
+      targetPath
+    );
+  }
+  return targetPath;
+}
+
+async function makeTempPdfPath(prefix: string): Promise<string> {
   const unique =
     typeof crypto !== "undefined" && typeof crypto.randomUUID === "function"
       ? crypto.randomUUID()
       : generateId();
-  return `/tmp/flatpack-${prefix}-${unique}.pdf`;
+  const osTempDir = await tempDir();
+  const safeFileName = assertSafeRelativePath(
+    `flatpack-${prefix}-${unique}.pdf`,
+    "temp PDF filename"
+  );
+  return join(osTempDir, safeFileName);
 }
 
 /**
@@ -182,25 +211,47 @@ class TauriOutputWriter implements OutputWriter {
   async writeAll(
     files: OutputFile[],
     config: OutputConfig,
-    onProgress?: OutputProgress
+    onProgress?: OutputProgress,
+    signal?: AbortSignal
   ): Promise<void> {
+    const safeOutputRoot = assertSafeTargetPath(config.outputPath, "output directory");
     const total = files.length;
+    const writtenPaths: string[] = [];
 
-    for (let i = 0; i < files.length; i++) {
-      const file = files[i];
-      const safeRelPath = assertSafeRelativePath(file.path, "output path");
-      const outputPath = `${config.outputPath}/${safeRelPath}`;
-      await this.writeFile(safeRelPath, file.content, outputPath);
-      onProgress?.(i + 1, total, safeRelPath);
+    try {
+      for (let i = 0; i < files.length; i++) {
+        if (signal?.aborted) {
+          throw new Error("Processing aborted");
+        }
+        const file = files[i]!;
+        const safeRelPath = assertSafeRelativePath(file.path, "output path");
+        const outputPath = `${safeOutputRoot}/${safeRelPath}`;
+        await this.writeFile(safeRelPath, file.content, outputPath);
+        writtenPaths.push(outputPath);
+        onProgress?.(i + 1, total, safeRelPath);
+      }
+      if (signal?.aborted) {
+        throw new Error("Processing aborted");
+      }
+    } catch (error) {
+      // Roll back partially written files on cancellation or write failure
+      for (const writtenPath of writtenPaths.reverse()) {
+        await invoke("delete_path", { path: writtenPath }).catch(() => {});
+      }
+      throw error;
     }
   }
 
-  async writeFile(_path: string, content: string | Uint8Array, outputPath: string): Promise<void> {
+  async writeFile(path: string, content: string | Uint8Array, outputPath: string): Promise<void> {
+    if (path && path !== outputPath) {
+      assertSafeRelativePath(path, "output path");
+    }
+    const safeDestination = assertSafeTargetPath(outputPath, "output file path");
     const bytes =
       typeof content === "string" ? new TextEncoder().encode(content) : content;
 
     await invoke("write_file", {
-      path: outputPath,
+      path: safeDestination,
       content: Array.from(bytes),
     });
   }
@@ -247,7 +298,7 @@ class TauriOutputWriter implements OutputWriter {
  */
 class TauriPdfConverter implements PdfConverter {
   async analyze(content: Uint8Array): Promise<PdfAnalysis> {
-    const tempPath = makeTempPdfPath("analyze");
+    const tempPath = await makeTempPdfPath("analyze");
     await invoke("write_file", {
       path: tempPath,
       content: Array.from(content),
@@ -271,7 +322,7 @@ class TauriPdfConverter implements PdfConverter {
   }
 
   async extractText(content: Uint8Array, _options?: ConversionOptions): Promise<ConversionResult> {
-    const tempPath = makeTempPdfPath("convert");
+    const tempPath = await makeTempPdfPath("convert");
     await invoke("write_file", {
       path: tempPath,
       content: Array.from(content),

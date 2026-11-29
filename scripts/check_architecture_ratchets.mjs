@@ -41,7 +41,13 @@ const EXCLUDED_DIRS = new Set([
 
 const BANNED_LEAN_TOKENS = new Set([
   "sorry",
+  "admit",
   "axiom",
+  "opaque",
+  "unsafe",
+  "implemented_by",
+  "extern",
+  "example",
   "native_decide",
   "sorryAx",
   "ofReduceBool",
@@ -68,6 +74,65 @@ function walkFiles(dir, predicate, results = []) {
     }
   }
   return results;
+}
+
+const DYNAMIC_EXEC_NAMES = new Set(["eval", "Function"]);
+const UNSAFE_HTML_NAMES = new Set([
+  "innerHTML",
+  "outerHTML",
+  "insertAdjacentHTML",
+  "dangerouslySetInnerHTML",
+]);
+
+function extractStaticString(expr) {
+  if (!expr) return null;
+  let current = expr;
+  while (ts.isParenthesizedExpression(current)) {
+    current = current.expression;
+  }
+  if (ts.isStringLiteral(current) || ts.isNoSubstitutionTemplateLiteral(current)) {
+    return current.text;
+  }
+  if (
+    ts.isBinaryExpression(current) &&
+    current.operatorToken.kind === ts.SyntaxKind.PlusToken
+  ) {
+    const left = extractStaticString(current.left);
+    const right = extractStaticString(current.right);
+    if (left !== null && right !== null) {
+      return left + right;
+    }
+  }
+  return null;
+}
+
+function isInsideTypeOnlyNode(node) {
+  let cur = node.parent;
+  while (cur) {
+    if (
+      ts.isTypeNode(cur) ||
+      ts.isInterfaceDeclaration(cur) ||
+      ts.isTypeAliasDeclaration(cur) ||
+      ts.isPropertySignature(cur) ||
+      ts.isMethodSignature(cur)
+    ) {
+      return true;
+    }
+    cur = cur.parent;
+  }
+  return false;
+}
+
+function extractPropertyNameText(nameNode) {
+  if (!nameNode) return null;
+  if (ts.isIdentifier(nameNode)) return nameNode.text;
+  if (ts.isStringLiteral(nameNode) || ts.isNoSubstitutionTemplateLiteral(nameNode)) {
+    return nameNode.text;
+  }
+  if (ts.isComputedPropertyName(nameNode)) {
+    return extractStaticString(nameNode.expression);
+  }
+  return null;
 }
 
 /**
@@ -105,60 +170,97 @@ export function analyzeTypeScriptAst(sourceText, filePath) {
       report(node, "no-explicit-any", "Explicit `any` type annotation is forbidden");
     }
 
-    // 2. Direct eval(...) or Function(...) calls
-    if (ts.isCallExpression(node)) {
-      const expr = node.expression;
-      if (ts.isIdentifier(expr) && (expr.text === "eval" || expr.text === "Function")) {
-        report(node, "no-dynamic-code-exec", `Direct call to ${expr.text}(...) is forbidden`);
-      }
-      if (
-        ts.isPropertyAccessExpression(expr) &&
-        (expr.name.text === "eval" || expr.name.text === "Function")
-      ) {
+    // 2. Any non-type identifier reference to `eval` or `Function`
+    //    Catches: eval(...), Function(...), new Function(...), (0, eval)(...), (eval)(...),
+    //    const e = eval, const F = Function, etc.
+    if (ts.isIdentifier(node) && DYNAMIC_EXEC_NAMES.has(node.text)) {
+      const parent = node.parent;
+      const handledByParent =
+        (ts.isPropertyAccessExpression(parent) && parent.name === node) ||
+        (ts.isPropertyAssignment(parent) && parent.name === node) ||
+        (ts.isShorthandPropertyAssignment(parent) && parent.name === node) ||
+        (ts.isJsxAttribute(parent) && parent.name === node) ||
+        (ts.isBindingElement(parent) && (parent.propertyName === node || parent.name === node));
+
+      if (!handledByParent && !isInsideTypeOnlyNode(node)) {
         report(
           node,
           "no-dynamic-code-exec",
-          `Property call to .${expr.name.text}(...) is forbidden`
+          `Reference to \`${node.text}\` is forbidden`
         );
       }
     }
 
-    // 3. `new Function(...)`
-    if (ts.isNewExpression(node)) {
-      const expr = node.expression;
-      if (ts.isIdentifier(expr) && expr.text === "Function") {
-        report(node, "no-dynamic-code-exec", "`new Function(...)` is forbidden");
-      }
-      if (ts.isPropertyAccessExpression(expr) && expr.name.text === "Function") {
-        report(node, "no-dynamic-code-exec", "`new ...Function(...)` is forbidden");
+    // 3. Property accesses: .eval, .Function, .innerHTML, .outerHTML, .insertAdjacentHTML,
+    //    .dangerouslySetInnerHTML, document.write / document.writeln
+    if (ts.isPropertyAccessExpression(node)) {
+      const prop = node.name.text;
+      if (DYNAMIC_EXEC_NAMES.has(prop)) {
+        report(node, "no-dynamic-code-exec", `Property access \`.${prop}\` is forbidden`);
+      } else if (UNSAFE_HTML_NAMES.has(prop)) {
+        report(node, "no-unsafe-html", `Property access \`.${prop}\` is forbidden`);
+      } else if (
+        (prop === "write" || prop === "writeln") &&
+        ts.isIdentifier(node.expression) &&
+        node.expression.text === "document"
+      ) {
+        report(node, "no-unsafe-html", `\`document.${prop}\` is forbidden`);
       }
     }
 
-    // 4. `dangerouslySetInnerHTML` in JSX attributes or object property names
+    // 4. Bracket / computed element accesses: obj["eval"], globalThis["Function"],
+    //    el[`innerHTML`], el["outerHTML"], el["insertAdjacentHTML"], document["write"]
+    if (ts.isElementAccessExpression(node)) {
+      const key = extractStaticString(node.argumentExpression);
+      if (key !== null) {
+        if (DYNAMIC_EXEC_NAMES.has(key)) {
+          report(node, "no-dynamic-code-exec", `Element access \`[${JSON.stringify(key)}]\` is forbidden`);
+        } else if (UNSAFE_HTML_NAMES.has(key)) {
+          report(node, "no-unsafe-html", `Element access \`[${JSON.stringify(key)}]\` is forbidden`);
+        } else if (
+          (key === "write" || key === "writeln") &&
+          ts.isIdentifier(node.expression) &&
+          node.expression.text === "document"
+        ) {
+          report(node, "no-unsafe-html", `\`document[${JSON.stringify(key)}]\` is forbidden`);
+        }
+      }
+    }
+
+    // 5. `dangerouslySetInnerHTML` in JSX attributes, property assignments (including computed),
+    //    and shorthand object properties (`{ dangerouslySetInnerHTML }`)
     if (ts.isJsxAttribute(node) && node.name.getText(sourceFile) === "dangerouslySetInnerHTML") {
       report(node, "no-unsafe-html", "`dangerouslySetInnerHTML` is forbidden");
     }
     if (ts.isPropertyAssignment(node)) {
-      const propName = ts.isIdentifier(node.name)
-        ? node.name.text
-        : ts.isStringLiteral(node.name)
-        ? node.name.text
-        : "";
+      const propName = extractPropertyNameText(node.name);
       if (propName === "dangerouslySetInnerHTML") {
         report(node, "no-unsafe-html", "`dangerouslySetInnerHTML` property is forbidden");
       }
     }
-
-    // 5. `.innerHTML` or `["innerHTML"]`
-    if (ts.isPropertyAccessExpression(node) && node.name.text === "innerHTML") {
-      report(node, "no-unsafe-html", "`.innerHTML` access is forbidden");
+    if (ts.isShorthandPropertyAssignment(node)) {
+      const propName = node.name.text;
+      if (propName === "dangerouslySetInnerHTML") {
+        report(node, "no-unsafe-html", "Shorthand `dangerouslySetInnerHTML` property is forbidden");
+      } else if (DYNAMIC_EXEC_NAMES.has(propName)) {
+        report(node, "no-dynamic-code-exec", `Shorthand \`${propName}\` property is forbidden`);
+      }
     }
-    if (
-      ts.isElementAccessExpression(node) &&
-      ts.isStringLiteral(node.argumentExpression) &&
-      node.argumentExpression.text === "innerHTML"
-    ) {
-      report(node, "no-unsafe-html", "`['innerHTML']` access is forbidden");
+
+    // 6. Destructuring bindings: `const { eval: e } = globalThis`, `const { dangerouslySetInnerHTML } = p`
+    if (ts.isBindingElement(node)) {
+      const key = node.propertyName
+        ? extractPropertyNameText(node.propertyName)
+        : ts.isIdentifier(node.name)
+        ? node.name.text
+        : null;
+      if (key !== null) {
+        if (DYNAMIC_EXEC_NAMES.has(key)) {
+          report(node, "no-dynamic-code-exec", `Destructuring \`${key}\` is forbidden`);
+        } else if (UNSAFE_HTML_NAMES.has(key)) {
+          report(node, "no-unsafe-html", `Destructuring \`${key}\` is forbidden`);
+        }
+      }
     }
 
     ts.forEachChild(node, visit);
@@ -277,9 +379,9 @@ export function tokenizeLeanIdentifiers(source) {
     }
   }
 
-  function scanInterpolatedString() {
-    // Assumes source[i..i+2] === 's!"'
-    advance(3);
+  function scanInterpolatedStringFromQuote() {
+    // Assumes source[i] === '"'
+    advance(1);
     while (i < len) {
       const ch = source[i];
       if (ch === "\\") {
@@ -299,6 +401,43 @@ export function tokenizeLeanIdentifiers(source) {
       }
       advance(1);
     }
+  }
+
+  /**
+   * Peek past whitespace, line comments, and nested block comments starting at `pos`
+   * to see if the next non-trivia token is `"`. Returns the index of `"` or -1.
+   */
+  function peekQuoteAfterTrivia(pos) {
+    let j = pos;
+    while (j < len) {
+      const c = source[j];
+      if (c === " " || c === "\t" || c === "\r" || c === "\n") {
+        j++;
+        continue;
+      }
+      if (c === "-" && source[j + 1] === "-") {
+        while (j < len && source[j] !== "\n") j++;
+        continue;
+      }
+      if (c === "/" && source[j + 1] === "-") {
+        j += 2;
+        let depth = 1;
+        while (j < len && depth > 0) {
+          if (source[j] === "/" && source[j + 1] === "-") {
+            depth++;
+            j += 2;
+          } else if (source[j] === "-" && source[j + 1] === "/") {
+            depth--;
+            j += 2;
+          } else {
+            j++;
+          }
+        }
+        continue;
+      }
+      return c === '"' ? j : -1;
+    }
+    return -1;
   }
 
   function trySkipCharLiteral() {
@@ -375,16 +514,6 @@ export function tokenizeLeanIdentifiers(source) {
       return true;
     }
 
-    // Interpolated string s!"...", m!"...", f!"..."
-    if (
-      (ch === "s" || ch === "m" || ch === "f") &&
-      source[i + 1] === "!" &&
-      source[i + 2] === '"'
-    ) {
-      scanInterpolatedString();
-      return true;
-    }
-
     // French-quoted Lean 4 escaped identifier «...»
     if (ch === "«") {
       const startLine = line;
@@ -418,7 +547,7 @@ export function tokenizeLeanIdentifiers(source) {
       return true;
     }
 
-    // Identifier token
+    // Identifier token (also detects interpolated strings `<ident>! "..."` with optional whitespace/comments!)
     if (isLeanIdentStart(ch)) {
       const start = i;
       const startLine = line;
@@ -427,6 +556,14 @@ export function tokenizeLeanIdentifiers(source) {
         advance(1);
       }
       const ident = source.slice(start, i);
+      if (ident.endsWith("!")) {
+        const quoteIdx = peekQuoteAfterTrivia(i);
+        if (quoteIdx !== -1) {
+          advance(quoteIdx - i);
+          scanInterpolatedStringFromQuote();
+          return true;
+        }
+      }
       tokens.push({ ident, line: startLine });
       return true;
     }

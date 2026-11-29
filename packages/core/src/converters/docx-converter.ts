@@ -6,7 +6,7 @@
 import type { ConversionResult, ConversionOptions, ConversionMetadata } from "./base-converter.js";
 import { successResult, failureResult } from "./base-converter.js";
 import { CANONICAL_ZIP_SAFETY_LIMITS } from "../state/index.js";
-import { assertSafeZipArchive, countWords, isZipBuffer } from "../utils/index.js";
+import { assertSafeZipArchive, countWords } from "../utils/index.js";
 
 interface MammothOptions {
   styleMap?: string[];
@@ -40,10 +40,9 @@ export async function convertDocx(
       );
     }
 
-    // Enforce ZIP bomb, entry-count, and zip-slip caps before loading mammoth
-    if (isZipBuffer(content)) {
-      assertSafeZipArchive(content);
-    }
+    // Unconditionally enforce ZIP bomb, SFX-preamble, entry-count, zip-slip, and
+    // streaming deflate byte caps before loading mammoth (OOXML DOCX is always a clean ZIP)
+    assertSafeZipArchive(content);
 
     let mammoth: MammothModule;
     try {

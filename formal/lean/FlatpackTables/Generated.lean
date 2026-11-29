@@ -43,9 +43,11 @@ def sessionCanTransition (fromState toState : SessionPhase) : Bool :=
   | .results, .scanning => true
   | .cancelled, .input => true
   | .cancelled, .preview => true
+  | .cancelled, .processing => true
   | .cancelled, .scanning => true
   | .failed, .input => true
   | .failed, .preview => true
+  | .failed, .processing => true
   | .failed, .scanning => true
   | _, _ => false
 
@@ -75,6 +77,7 @@ def pipelineCanTransition (fromState toState : PipelineStage) : Bool :=
   | .idle, .scanning => true
   | .idle, .analyzing => true
   | .idle, .processing => true
+  | .idle, .cancelled => true
   | .scanning, .analyzing => true
   | .scanning, .planning => true
   | .scanning, .processing => true
@@ -142,14 +145,14 @@ structure ProcessingLimitsSpec where
 def processingLimits : ProcessingLimitsSpec := {
   chunkThreshold := 450000
   defaultSoftWarning := 200000
-  webMaxFileSize := 2147483648
+  webMaxFileSize := 524288000
   minChunkWords := 1000
   chunkOverlapWords := 100
   maxDirectoryDepth := 50
   maxFilesPerBundle := 100
   targetBundleSize := 50000
   maxFilenameBytes := 255
-  maxCharsPerChunk := 500000
+  maxCharsPerChunk := 4500000
 }
 
 structure ZipSafetyLimitsSpec where

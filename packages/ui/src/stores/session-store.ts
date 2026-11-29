@@ -117,7 +117,10 @@ export const useSessionStore = create<SessionState>((set, get) => ({
     if (isStaleSession(state.sessionGeneration, expectedGeneration)) {
       return false;
     }
-    if (nextPhase !== state.phase && !canTransitionSessionPhase(state.phase, nextPhase)) {
+    if (nextPhase === state.phase) {
+      return !isSessionPhaseTerminal(state.phase);
+    }
+    if (!canTransitionSessionPhase(state.phase, nextPhase)) {
       return false;
     }
     set({ phase: nextPhase });

@@ -22,26 +22,54 @@ const NAMED_HTML_ENTITIES: ReadonlyMap<string, string> = new Map([
   ["trade", "™"],
 ]);
 
+const BLOCKED_HTML_TAGS = [
+  "script",
+  "style",
+  "iframe",
+  "object",
+  "embed",
+  "noscript",
+  "svg",
+  "math",
+  "template",
+] as const;
+
 /**
- * Strip executable, style, and embedded HTML blocks robustly (including
- * whitespace in closing tags and unclosed trailing blocks).
+ * Strip HTML comments and executable/style/embedded HTML blocks iteratively to a
+ * fixed point (preventing comment-split `<scr<!-- -->ipt>` and nested
+ * `<scr<style></style>ipt>` reassembly, and preserving body text after
+ * `<!--<script>-->` or `</script foo>`).
  */
 export function stripDangerousHtmlBlocks(html: string): string {
   let cleaned = html;
-  const blockedTags = ["script", "style", "iframe", "object", "embed", "noscript"];
 
-  for (const tag of blockedTags) {
-    // Strip matched open..close pairs (allowing whitespace before '>')
-    cleaned = cleaned.replace(
-      new RegExp(`<${tag}\\b[^>]*>[\\s\\S]*?<\\/${tag}\\s*>`, "gi"),
-      ""
-    );
-    // Strip unclosed trailing open block
-    cleaned = cleaned.replace(new RegExp(`<${tag}\\b[^>]*>[\\s\\S]*$`, "gi"), "");
+  for (let pass = 0; pass < 10; pass++) {
+    const prev = cleaned;
+
+    // Strip HTML comments FIRST so commented tags never swallow following body text
+    // and comment-split tag names coalesce before dangerous-block removal
+    cleaned = cleaned.replace(/<!--[\s\S]*?-->/g, "");
+
+    for (const tag of BLOCKED_HTML_TAGS) {
+      // Match open..close pairs allowing attributes/whitespace in closing tag (`</script foo>`)
+      cleaned = cleaned.replace(
+        new RegExp(`<${tag}\\b[^>]*>[\\s\\S]*?<\\/${tag}\\b[^>]*>`, "gi"),
+        ""
+      );
+    }
+
+    if (cleaned === prev) {
+      break;
+    }
   }
 
-  // Strip HTML comments
-  cleaned = cleaned.replace(/<!--[\s\S]*?-->/g, "");
+  // After matched pairs and comments converge, strip genuinely unclosed trailing blocks/comments
+  cleaned = cleaned.replace(/<!--[\s\S]*$/g, "");
+  for (const tag of BLOCKED_HTML_TAGS) {
+    cleaned = cleaned.replace(new RegExp(`<${tag}\\b[^>]*>[\\s\\S]*$`, "gi"), "");
+    cleaned = cleaned.replace(new RegExp(`<\\/?${tag}\\b[^>]*>`, "gi"), "");
+  }
+
   return cleaned;
 }
 
@@ -72,6 +100,77 @@ export function decodeHtmlEntities(text: string): string {
 }
 
 /**
+ * Decode HTML entities in a URL attribute value (including semicolon-optional numeric
+ * character references and `&colon;`/`&tab;`/`&newline;`) for strict scheme inspection.
+ */
+function decodeUrlEntitiesOnce(raw: string): string {
+  return raw.replace(
+    /&(?:(amp|lt|gt|quot|apos|nbsp|colon|tab|newline);?|#0*(\d+);?|#x0*([0-9a-fA-F]+);?)/gi,
+    (match, named?: string, dec?: string, hex?: string) => {
+      if (named) {
+        const lower = named.toLowerCase();
+        if (lower === "colon") return ":";
+        if (lower === "tab") return "\t";
+        if (lower === "newline") return "\n";
+        const mapped = NAMED_HTML_ENTITIES.get(lower);
+        return mapped !== undefined ? mapped : match;
+      }
+      const codePoint = dec ? parseInt(dec, 10) : hex ? parseInt(hex, 16) : -1;
+      if (
+        Number.isInteger(codePoint) &&
+        codePoint >= 0x00 &&
+        codePoint <= 0x10ffff &&
+        !(codePoint >= 0xd800 && codePoint <= 0xdfff)
+      ) {
+        return String.fromCodePoint(codePoint);
+      }
+      return "";
+    }
+  );
+}
+
+/**
+ * Validate an HTML `href` or `src` URL against a strict safe-scheme allowlist
+ * (`http:`, `https:`, `mailto:`, or scheme-less relative path) AFTER decoding
+ * HTML entities and stripping ASCII control/whitespace characters.
+ */
+export function sanitizeHtmlUrl(rawUrl: string): string | null {
+  let decoded = rawUrl;
+  let firstDecoded = "";
+
+  // Decode up to 4 passes to defeat single- and multi-encoded obfuscation
+  // (e.g., `&#106;avascript:`, `&#x09;javascript:`, `&amp;#106;avascript:`)
+  for (let pass = 0; pass < 4; pass++) {
+    const next = decodeUrlEntitiesOnce(decoded);
+    if (pass === 0) {
+      firstDecoded = next;
+    }
+    if (next === decoded) {
+      break;
+    }
+    decoded = next;
+  }
+
+  // eslint-disable-next-line no-control-regex
+  const probe = decoded.replace(/[\x00-\x20\x7f]+/g, "");
+  if (!probe) {
+    return null;
+  }
+
+  const isAllowedExplicitScheme = /^(?:https?:|mailto:)/i.test(probe);
+  const hasAnyScheme = /^[^/?#:]+:/i.test(probe);
+
+  if (!isAllowedExplicitScheme && hasAnyScheme) {
+    return null;
+  }
+
+  // Strip ASCII control characters from returned URL
+  // eslint-disable-next-line no-control-regex
+  const safe = firstDecoded.replace(/[\x00-\x1f\x7f]+/g, "").trim();
+  return safe || null;
+}
+
+/**
  * Convert HTML to Markdown
  */
 export async function convertHtml(
@@ -86,10 +185,12 @@ export async function convertHtml(
     }
 
     const html = stripBom(decodeContent(content, encodingInfo.encoding));
-    const markdown = htmlToMarkdown(html, options);
+    const cleanedHtml = stripDangerousHtmlBlocks(html);
+    const markdown = htmlToMarkdown(cleanedHtml, options);
     const wordCount = countWords(markdown);
 
-    const titleMatch = html.match(/<title[^>]*>([^<]+)<\/title\s*>/i);
+    // Extract title from cleaned HTML so commented-out <title> tags are ignored
+    const titleMatch = cleanedHtml.match(/<title\b[^>]*>([^<]+)<\/title\s*>/i);
     const title = titleMatch?.[1] ? decodeHtmlEntities(titleMatch[1].trim()) : undefined;
 
     return successResult(markdown, wordCount, [], { title });
@@ -101,10 +202,10 @@ export async function convertHtml(
 }
 
 /**
- * Convert HTML to Markdown
+ * Convert already-sanitized HTML to Markdown
  */
-function htmlToMarkdown(html: string, options?: ConversionOptions): string {
-  let markdown = stripDangerousHtmlBlocks(html);
+function htmlToMarkdown(cleanedHtml: string, options?: ConversionOptions): string {
+  let markdown = cleanedHtml;
 
   // Convert headings
   markdown = markdown.replace(/<h1[^>]*>([\s\S]*?)<\/h1\s*>/gi, "\n# $1\n");
@@ -124,31 +225,35 @@ function htmlToMarkdown(html: string, options?: ConversionOptions): string {
   markdown = markdown.replace(/<code[^>]*>([\s\S]*?)<\/code\s*>/gi, "`$1`");
   markdown = markdown.replace(/<pre[^>]*>([\s\S]*?)<\/pre\s*>/gi, "\n```\n$1\n```\n");
 
-  // Convert links (drop javascript:/data: URLs)
+  // Convert links (decode entities and enforce safe-scheme allowlist before emitting)
   markdown = markdown.replace(
-    /<a\b[^>]*href=["']([^"']+)["'][^>]*>([\s\S]*?)<\/a\s*>/gi,
-    (_m: string, href: string, text: string) => {
-      const trimmedHref = href.trim();
-      if (/^(?:javascript|vbscript|data):/i.test(trimmedHref)) {
-        return text;
+    /<a\b[^>]*\bhref\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))[^>]*>([\s\S]*?)<\/a\s*>/gi,
+    (_m: string, dq?: string, sq?: string, uq?: string, text?: string) => {
+      const rawHref = dq ?? sq ?? uq ?? "";
+      const linkText = text ?? "";
+      const safeHref = sanitizeHtmlUrl(rawHref);
+      if (!safeHref) {
+        return linkText;
       }
-      return `[${text}](${trimmedHref})`;
+      return `[${linkText}](${safeHref})`;
     }
   );
 
-  // Convert images
+  // Convert images (enforce same safe-scheme URL allowlist on img src)
   if (options?.includeImages) {
-    markdown = markdown.replace(
-      /<img[^>]*src=["']([^"']+)["'][^>]*alt=["']([^"']*)["'][^>]*\/?>/gi,
-      "![$2]($1)"
-    );
-    markdown = markdown.replace(
-      /<img[^>]*alt=["']([^"']*)["'][^>]*src=["']([^"']+)["'][^>]*\/?>/gi,
-      "![$1]($2)"
-    );
-    markdown = markdown.replace(/<img[^>]*src=["']([^"']+)["'][^>]*\/?>/gi, "![]($1)");
+    markdown = markdown.replace(/<img\b([^>]*)\/?>/gi, (_m: string, attrs: string) => {
+      const srcMatch = attrs.match(/\bsrc\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))/i);
+      const rawSrc = srcMatch?.[1] ?? srcMatch?.[2] ?? srcMatch?.[3] ?? "";
+      const safeSrc = sanitizeHtmlUrl(rawSrc);
+      if (!safeSrc) {
+        return "";
+      }
+      const altMatch = attrs.match(/\balt\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))/i);
+      const alt = altMatch?.[1] ?? altMatch?.[2] ?? altMatch?.[3] ?? "";
+      return `![${alt}](${safeSrc})`;
+    });
   } else {
-    markdown = markdown.replace(/<img[^>]*>/gi, "");
+    markdown = markdown.replace(/<img\b[^>]*>/gi, "");
   }
 
   // Convert unordered lists

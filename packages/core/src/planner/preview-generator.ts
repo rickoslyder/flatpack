@@ -49,7 +49,7 @@ export function generateProcessingPlan(
   options?: PlanOptions
 ): ProcessingPlan {
   const warnings: PlanningWarning[] = [];
-  const outputExtension = options?.outputExtension || ".md";
+  const outputExtension = options?.outputExtension ?? ".md";
 
   // Sort inputs deterministically
   const sortedInputs = [...files].sort((a, b) =>
@@ -120,9 +120,18 @@ export function generateProcessingPlan(
 
     proposedNames.set(file.relativePath, outputName);
 
+    const effectiveMaxWords = Math.min(
+      PROCESSING_LIMITS.CHUNK_THRESHOLD,
+      TIER_LIMITS[config.tier].maxWordsPerSource
+    );
     const chunkCount =
       action === "chunk"
-        ? estimateChunkCount(file.wordCount, PROCESSING_LIMITS.CHUNK_THRESHOLD)
+        ? Math.max(
+            estimateChunkCount(file.wordCount, effectiveMaxWords),
+            file.tier === "passthrough" && file.size > PROCESSING_LIMITS.MAX_CHARS_PER_CHUNK
+              ? Math.max(2, Math.ceil(file.size / (PROCESSING_LIMITS.MAX_CHARS_PER_CHUNK * 0.9)))
+              : 1
+          )
         : undefined;
 
     plannedFiles.push({
@@ -248,8 +257,14 @@ function determineAction(file: AnalyzedFile, config: FlatpackConfig): FileAction
     return FILE_TIER_DEFAULT_ACTION.ocr;
   }
 
-  const maxWords = TIER_LIMITS[config.tier].maxWordsPerSource;
-  if (file.wordCount > maxWords) {
+  const maxWords = Math.min(
+    PROCESSING_LIMITS.CHUNK_THRESHOLD,
+    TIER_LIMITS[config.tier].maxWordsPerSource
+  );
+  if (
+    file.wordCount > maxWords ||
+    (file.tier === "passthrough" && file.size > PROCESSING_LIMITS.MAX_CHARS_PER_CHUNK)
+  ) {
     return "chunk";
   }
 

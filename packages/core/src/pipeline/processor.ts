@@ -15,7 +15,7 @@ import type {
   ProcessingResults,
 } from "../types/index.js";
 import type { ScanResult, DirectoryScanner } from "../analyzer/index.js";
-import type { OutputWriter, OutputConfig, FileResult } from "../output/index.js";
+import type { OutputWriter, OutputConfig, FileResult, ChunkPartResult } from "../output/index.js";
 import { analyzeFiles } from "../analyzer/index.js";
 import { generateProcessingPlan, createChunkNamingScheme } from "../planner/index.js";
 import { convert } from "../converters/index.js";
@@ -212,6 +212,12 @@ export async function processFiles(
         if (output.parts.length === 1) {
           const single = output.parts[0]!;
           processedContents.set(planned.source.relativePath, single.content);
+          fileResults.set(planned.source.relativePath, {
+            success: true,
+            wordCount: output.totalWordCount,
+            outputSize: output.totalOutputSize,
+            totalParts: 1,
+          });
         } else {
           // Emit all chunk parts with unique collision-free filenames
           const partNames = createChunkNamingScheme(
@@ -221,6 +227,7 @@ export async function processFiles(
             PATH_SEPARATORS[config.pathSeparator]
           );
           const partEntries: Array<{ outputPath: string; content: string }> = [];
+          const chunkPartsMeta: ChunkPartResult[] = [];
           for (let i = 0; i < output.parts.length; i++) {
             const part = output.parts[i]!;
             const partName = partNames[i]!;
@@ -239,16 +246,22 @@ export async function processFiles(
             });
             usedOutputNames.add(partName.toLowerCase());
             partEntries.push({ outputPath: partName, content: fullPart });
+            chunkPartsMeta.push({
+              outputName: partName,
+              wordCount: part.wordCount,
+              outputSize: utf8ByteLength(fullPart),
+              partNumber: i + 1,
+            });
           }
           chunkedOutputs.set(planned.source.relativePath, partEntries);
+          fileResults.set(planned.source.relativePath, {
+            success: true,
+            wordCount: output.totalWordCount,
+            outputSize: chunkPartsMeta.reduce((sum, p) => sum + p.outputSize, 0),
+            totalParts: output.parts.length,
+            chunkParts: chunkPartsMeta,
+          });
         }
-
-        fileResults.set(planned.source.relativePath, {
-          success: true,
-          wordCount: output.totalWordCount,
-          outputSize: output.totalOutputSize,
-          totalParts: output.parts.length,
-        });
       } catch (error) {
         const normalized = normalizeError(error, planned.source.relativePath);
         if (getErrorPolicy(normalized.code).fatal) {
@@ -277,20 +290,40 @@ export async function processFiles(
       checkAbort();
 
       try {
-        const bundleContent = await processBundleFiles(
+        const bundleOutcome = await processBundleFiles(
           bundle.files.map((f) => f.source),
           config,
           options.scanner,
           options.signal
         );
-        processedContents.set(bundle.id, bundleContent);
-        const words = countWords(bundleContent);
-        const bytes = utf8ByteLength(bundleContent);
-        fileResults.set(bundle.id, {
-          success: true,
-          wordCount: words,
-          outputSize: bytes,
-        });
+
+        // Record per-file results and propagate any per-file errors into errors/onError
+        for (const [relPath, res] of bundleOutcome.perFileResults) {
+          fileResults.set(relPath, res);
+        }
+        for (const [relPath, errMsg] of bundleOutcome.perFileErrors) {
+          errors.set(relPath, errMsg);
+          options.onProgress?.onError?.(new Error(errMsg), relPath);
+        }
+
+        if (bundleOutcome.succeededCount > 0) {
+          processedContents.set(bundle.id, bundleOutcome.content);
+          fileResults.set(bundle.id, {
+            success: true,
+            wordCount: bundleOutcome.bundleWordCount,
+            outputSize: bundleOutcome.bundleOutputSize,
+          });
+        } else {
+          const fallbackMsg =
+            bundleOutcome.perFileErrors.values().next().value ||
+            "All files in bundle failed processing";
+          fileResults.set(bundle.id, {
+            success: false,
+            wordCount: 0,
+            outputSize: 0,
+            error: fallbackMsg,
+          });
+        }
       } catch (error) {
         if (options.signal?.aborted) {
           throw error;
@@ -352,8 +385,11 @@ export async function processFiles(
     await options.writer.writeAll(
       outputFiles,
       options.outputConfig,
-      options.onProgress?.onProcess
+      options.onProgress?.onProcess,
+      options.signal
     );
+
+    checkAbort();
 
     transition("complete");
 
@@ -369,15 +405,18 @@ export async function processFiles(
 
     return results;
   } catch (error) {
+    const err = error instanceof Error ? error : new Error(String(error));
     if (options.signal?.aborted) {
       if (canTransitionPipelineStage(currentStage, "cancelled")) {
         transition("cancelled");
       }
-    } else if (canTransitionPipelineStage(currentStage, "error")) {
-      transition("error");
+      // Clean user-initiated cancellation does NOT invoke onError
+    } else {
+      if (canTransitionPipelineStage(currentStage, "error")) {
+        transition("error");
+      }
+      options.onProgress?.onError?.(err);
     }
-    const err = error instanceof Error ? error : new Error(String(error));
-    options.onProgress?.onError?.(err);
     throw err;
   }
 }
@@ -434,16 +473,28 @@ async function processSingleFile(
   };
 }
 
+interface BundleProcessOutcome {
+  content: string;
+  bundleWordCount: number;
+  bundleOutputSize: number;
+  succeededCount: number;
+  perFileResults: Map<string, FileResult>;
+  perFileErrors: Map<string, string>;
+}
+
 /**
- * Process bundle files into merged content
+ * Process bundle files into merged content while tracking per-file results and errors.
  */
 async function processBundleFiles(
   files: AnalyzedFile[],
   config: FlatpackConfig,
   scanner: DirectoryScanner,
   signal?: AbortSignal
-): Promise<string> {
+): Promise<BundleProcessOutcome> {
   const parts: string[] = [];
+  const perFileResults = new Map<string, FileResult>();
+  const perFileErrors = new Map<string, string>();
+  let succeededCount = 0;
   const total = files.length;
 
   parts.push("# Bundled Files\n");
@@ -461,16 +512,42 @@ async function processBundleFiles(
     try {
       const processed = await processSingleFile(file, config, scanner);
       parts.push(processed.parts.map((p) => p.content).join("\n\n"));
+      perFileResults.set(file.relativePath, {
+        success: true,
+        wordCount: processed.totalWordCount,
+        outputSize: processed.totalOutputSize,
+        totalParts: processed.parts.length,
+      });
+      succeededCount++;
     } catch (error) {
+      if (signal?.aborted) {
+        throw error;
+      }
       const normalized = normalizeError(error, file.relativePath);
       if (getErrorPolicy(normalized.code).fatal) {
         throw error;
       }
-      parts.push(`*Error processing file: ${normalized.message}*\n`);
+      const message = normalized.message || "Unknown error";
+      perFileErrors.set(file.relativePath, message);
+      perFileResults.set(file.relativePath, {
+        success: false,
+        wordCount: 0,
+        outputSize: 0,
+        error: message,
+      });
+      parts.push(`*Error processing file: ${message}*\n`);
     }
   }
 
-  return parts.join("\n");
+  const content = parts.join("\n");
+  return {
+    content,
+    bundleWordCount: countWords(content),
+    bundleOutputSize: utf8ByteLength(content),
+    succeededCount,
+    perFileResults,
+    perFileErrors,
+  };
 }
 
 /**

@@ -13,7 +13,12 @@ export { successResult, failureResult } from "./base-converter.js";
 
 // Individual converters
 export { textConverter, convertText } from "./text-converter.js";
-export { htmlConverter, convertHtml } from "./html-converter.js";
+export {
+  htmlConverter,
+  convertHtml,
+  stripDangerousHtmlBlocks,
+  sanitizeHtmlUrl,
+} from "./html-converter.js";
 export { docxConverter, convertDocx } from "./docx-converter.js";
 export { xlsxConverter, convertXlsx } from "./xlsx-converter.js";
 export { pptxConverter, convertPptx } from "./pptx-converter.js";

@@ -3,7 +3,7 @@
  */
 
 // Manifest generator
-export type { ManifestOptions, FileResult } from "./manifest-generator.js";
+export type { ManifestOptions, FileResult, ChunkPartResult } from "./manifest-generator.js";
 export {
   generateManifest,
   serializeManifest,

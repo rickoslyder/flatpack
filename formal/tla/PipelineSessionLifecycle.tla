@@ -5,7 +5,8 @@ CONSTANTS
   MaxGen,
   BugSkipGenGuard,
   BugSkipAbortPrev,
-  BugAllowCancelResurrect
+  BugAllowCancelResurrect,
+  BugRetryDeadlock
 
 VARIABLES
   phase,
@@ -104,6 +105,21 @@ UserStartProcessing ==
         /\ cancelledGen' = 0
         /\ UNCHANGED <<previewGen>>
 
+\* User retries processing from cancelled or failed when a valid scanned preview plan exists
+UserRetryProcessing ==
+  /\ phase \in {"cancelled", "failed"}
+  /\ previewGen > 0
+  /\ currentGen < MaxGen
+  /\ LET nextGen == currentGen + 1
+         keptWorkers == IF BugSkipAbortPrev THEN activeWorkers ELSE AbortAll(activeWorkers)
+     IN /\ currentGen' = nextGen
+        /\ phase' = IF BugRetryDeadlock THEN phase ELSE "processing"
+        /\ activeWorkers' = keptWorkers \cup {[kind |-> "process", gen |-> nextGen, aborted |-> FALSE]}
+        /\ resultsGen' = 0
+        /\ resultsOwnerGen' = 0
+        /\ cancelledGen' = 0
+        /\ UNCHANGED <<previewGen>>
+
 \* Async processing worker completes
 WorkerFinishProcess ==
   \E w \in activeWorkers :
@@ -173,6 +189,7 @@ Next ==
   \/ WorkerFinishScan
   \/ WorkerFailScan
   \/ UserStartProcessing
+  \/ UserRetryProcessing
   \/ WorkerFinishProcess
   \/ WorkerFailProcess
   \/ UserCancel
@@ -203,5 +220,13 @@ NoStaleGenerationOverwrite ==
 \* A cancelled run can never be resurrected into results without starting a new run
 CancelledNeverResurrects ==
   (cancelledGen = currentGen /\ cancelledGen > 0) => phase /= "results"
+
+\* Every non-aborted background worker MUST correspond to its live active UI phase
+\* (catches retry-after-cancel/fail deadlock where a worker runs invisibly while UI stays wedged)
+ActiveWorkerMatchesPhase ==
+  \A w \in activeWorkers :
+    ~w.aborted =>
+      \/ (w.kind = "scan" /\ phase = "scanning")
+      \/ (w.kind = "process" /\ phase = "processing")
 
 =============================================================================

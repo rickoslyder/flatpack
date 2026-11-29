@@ -10,7 +10,8 @@ import {
   assertSafeZipArchive,
   assertSafeZipEntryPath,
   countWords,
-  utf8ByteLength,
+  readZipEntryTextBounded,
+  type StreamableZipEntry,
 } from "../utils/index.js";
 import { decodeHtmlEntities, stripDangerousHtmlBlocks } from "./html-converter.js";
 
@@ -19,12 +20,8 @@ interface JSZipModule {
 }
 
 interface JSZipInstance {
-  files: Record<string, JSZipFile>;
-  file: (path: string) => JSZipFile | null;
-}
-
-interface JSZipFile {
-  async: (type: "string") => Promise<string>;
+  files: Record<string, StreamableZipEntry>;
+  file: (path: string) => StreamableZipEntry | null;
 }
 
 /**
@@ -92,11 +89,16 @@ export async function convertEpub(
       const safePath = assertSafeZipEntryPath(entryPath);
       const entry = zip.file(safePath);
       if (!entry) return null;
-      const text = await entry.async("string");
-      extractedBytes += utf8ByteLength(text);
-      if (extractedBytes > CANONICAL_ZIP_SAFETY_LIMITS.maxTotalUncompressedBytes) {
-        throw new Error("EPUB extracted content exceeds total uncompressed byte limit");
-      }
+      const remaining = Math.max(
+        0,
+        CANONICAL_ZIP_SAFETY_LIMITS.maxTotalUncompressedBytes - extractedBytes
+      );
+      const { text, bytes } = await readZipEntryTextBounded(
+        entry,
+        CANONICAL_ZIP_SAFETY_LIMITS.maxEntryUncompressedBytes,
+        remaining
+      );
+      extractedBytes += bytes;
       return text;
     };
 

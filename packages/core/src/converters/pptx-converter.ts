@@ -8,9 +8,10 @@ import { successResult, failureResult } from "./base-converter.js";
 import { CANONICAL_ZIP_SAFETY_LIMITS } from "../state/index.js";
 import {
   assertSafeZipArchive,
+  assertSafeZipEntryPath,
   countWords,
-  isZipBuffer,
-  utf8ByteLength,
+  readZipEntryTextBounded,
+  type StreamableZipEntry,
 } from "../utils/index.js";
 import { decodeHtmlEntities } from "./html-converter.js";
 
@@ -19,12 +20,8 @@ interface JSZipModule {
 }
 
 interface JSZipInstance {
-  files: Record<string, JSZipFile>;
-  file: (path: string) => JSZipFile | null;
-}
-
-interface JSZipFile {
-  async: (type: "string") => Promise<string>;
+  files: Record<string, StreamableZipEntry>;
+  file: (path: string) => StreamableZipEntry | null;
 }
 
 /**
@@ -42,11 +39,8 @@ export async function convertPptx(
       );
     }
 
-    if (isZipBuffer(content)) {
-      assertSafeZipArchive(content);
-    } else {
-      return failureResult("Invalid PPTX archive: missing ZIP header");
-    }
+    // Unconditionally enforce ZIP safety (including rejecting SFX preambles & spoofed bombs)
+    assertSafeZipArchive(content);
 
     let JSZip: JSZipModule;
     try {
@@ -69,13 +63,19 @@ export async function convertPptx(
     let extractedBytes = 0;
 
     const readBounded = async (entryPath: string): Promise<string | null> => {
-      const entry = zip.file(entryPath);
+      const safePath = assertSafeZipEntryPath(entryPath);
+      const entry = zip.file(safePath);
       if (!entry) return null;
-      const text = await entry.async("string");
-      extractedBytes += utf8ByteLength(text);
-      if (extractedBytes > CANONICAL_ZIP_SAFETY_LIMITS.maxTotalUncompressedBytes) {
-        throw new Error("PPTX extracted content exceeds total uncompressed byte limit");
-      }
+      const remaining = Math.max(
+        0,
+        CANONICAL_ZIP_SAFETY_LIMITS.maxTotalUncompressedBytes - extractedBytes
+      );
+      const { text, bytes } = await readZipEntryTextBounded(
+        entry,
+        CANONICAL_ZIP_SAFETY_LIMITS.maxEntryUncompressedBytes,
+        remaining
+      );
+      extractedBytes += bytes;
       return text;
     };
 

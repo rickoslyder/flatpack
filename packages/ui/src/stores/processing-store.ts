@@ -151,7 +151,11 @@ export const useProcessingStore = create<ProcessingState>((set, get) => ({
     if (isStaleGeneration(state.runGeneration, expectedGeneration)) {
       return false;
     }
-    if (phase !== state.phase && !canTransitionPipelineStage(state.phase, phase)) {
+    if (phase === state.phase) {
+      if (isPipelineStageTerminal(state.phase)) {
+        return false;
+      }
+    } else if (!canTransitionPipelineStage(state.phase, phase)) {
       return false;
     }
 
@@ -180,7 +184,10 @@ export const useProcessingStore = create<ProcessingState>((set, get) => ({
 
   setFileStatus: (path, status, expectedGeneration) =>
     set((state) => {
-      if (isStaleGeneration(state.runGeneration, expectedGeneration)) {
+      if (
+        isStaleGeneration(state.runGeneration, expectedGeneration) ||
+        isPipelineStageTerminal(state.phase)
+      ) {
         return state;
       }
       const newStatuses = new Map(state.fileStatuses);
@@ -191,7 +198,10 @@ export const useProcessingStore = create<ProcessingState>((set, get) => ({
 
   addError: (error, expectedGeneration) =>
     set((state) => {
-      if (isStaleGeneration(state.runGeneration, expectedGeneration)) {
+      if (
+        isStaleGeneration(state.runGeneration, expectedGeneration) ||
+        isPipelineStageTerminal(state.phase)
+      ) {
         return state;
       }
       return {
@@ -205,7 +215,10 @@ export const useProcessingStore = create<ProcessingState>((set, get) => ({
 
   updateStats: (stats, expectedGeneration) =>
     set((state) => {
-      if (isStaleGeneration(state.runGeneration, expectedGeneration)) {
+      if (
+        isStaleGeneration(state.runGeneration, expectedGeneration) ||
+        isPipelineStageTerminal(state.phase)
+      ) {
         return state;
       }
       return {
