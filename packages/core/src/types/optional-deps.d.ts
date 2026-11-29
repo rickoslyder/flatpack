@@ -24,10 +24,19 @@ declare module "mammoth" {
 }
 
 declare module "jszip" {
+  interface JSZipStreamHelper {
+    on(event: "data", cb: (chunk: Uint8Array) => void): JSZipStreamHelper;
+    on(event: "error", cb: (err: Error) => void): JSZipStreamHelper;
+    on(event: "end", cb: () => void): JSZipStreamHelper;
+    pause(): JSZipStreamHelper;
+    resume(): JSZipStreamHelper;
+  }
+
   interface JSZipFile {
     async(type: "string"): Promise<string>;
     async(type: "arraybuffer"): Promise<ArrayBuffer>;
     async(type: "uint8array"): Promise<Uint8Array>;
+    internalStream?(type: "uint8array"): JSZipStreamHelper;
   }
 
   interface JSZipInstance {

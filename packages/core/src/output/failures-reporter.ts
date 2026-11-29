@@ -1,6 +1,6 @@
 /**
  * Failures reporter
- * Generates FAILURES.md with detailed failure information
+ * Generates FAILURES.md with detailed failure information (prototype-safe grouping).
  */
 
 import type { FailedFile, ProcessingPlan } from "../types/index.js";
@@ -18,14 +18,12 @@ export function generateFailuresReport(
 
   const lines: string[] = [];
 
-  // Header
   lines.push("# Processing Failures Report");
   lines.push("");
   lines.push(`Generated: ${new Date().toISOString()}`);
   lines.push(`Total failures: ${failures.length}`);
   lines.push("");
 
-  // Summary by error type
   lines.push("## Summary by Error Type");
   lines.push("");
 
@@ -33,13 +31,12 @@ export function generateFailuresReport(
   lines.push("| Error Type | Count |");
   lines.push("|------------|-------|");
 
-  for (const [code, files] of Object.entries(byError)) {
+  for (const [code, files] of byError) {
     lines.push(`| ${formatErrorCode(code)} | ${files.length} |`);
   }
 
   lines.push("");
 
-  // Detailed failures
   lines.push("## Detailed Failures");
   lines.push("");
 
@@ -52,12 +49,10 @@ export function generateFailuresReport(
     lines.push("");
   }
 
-  // Suggestions
   lines.push("## Suggested Actions");
   lines.push("");
   lines.push(generateSuggestions(failures));
 
-  // Footer
   lines.push("");
   lines.push("---");
   lines.push("");
@@ -66,9 +61,6 @@ export function generateFailuresReport(
   return lines.join("\n");
 }
 
-/**
- * Generate empty report when no failures
- */
 function generateEmptyReport(): string {
   return `# Processing Failures Report
 
@@ -85,27 +77,26 @@ All files were processed successfully! 🎉
 }
 
 /**
- * Group failures by error code
+ * Group failures by error code (prototype-safe Map)
  */
 function groupByErrorCode(
   failures: FailedFile[]
-): Record<string, FailedFile[]> {
-  const groups: Record<string, FailedFile[]> = {};
+): Map<string, FailedFile[]> {
+  const groups = new Map<string, FailedFile[]>();
 
   for (const failure of failures) {
     const code = failure.errorCode;
-    if (!groups[code]) {
-      groups[code] = [];
+    const list = groups.get(code);
+    if (list) {
+      list.push(failure);
+    } else {
+      groups.set(code, [failure]);
     }
-    groups[code]!.push(failure);
   }
 
   return groups;
 }
 
-/**
- * Format error code for display
- */
 function formatErrorCode(code: string): string {
   return code
     .split("_")
@@ -113,9 +104,6 @@ function formatErrorCode(code: string): string {
     .join(" ");
 }
 
-/**
- * Generate suggestions based on failure types
- */
 function generateSuggestions(failures: FailedFile[]): string {
   const suggestions: string[] = [];
   const codes = new Set(failures.map((f) => f.errorCode));
@@ -166,7 +154,7 @@ function generateSuggestions(failures: FailedFile[]): string {
 }
 
 /**
- * Create failed file records from processing plan
+ * Create failed file records from processing plan and runtime errors.
  */
 export function createFailedFileRecords(
   plan: ProcessingPlan,
@@ -174,7 +162,6 @@ export function createFailedFileRecords(
 ): FailedFile[] {
   const failures: FailedFile[] = [];
 
-  // From skipped files
   for (const skipped of plan.skipped) {
     failures.push({
       originalPath: skipped.source.relativePath,
@@ -184,7 +171,6 @@ export function createFailedFileRecords(
     });
   }
 
-  // From processing errors
   for (const [path, error] of errors) {
     failures.push({
       originalPath: path,
@@ -197,9 +183,6 @@ export function createFailedFileRecords(
   return failures;
 }
 
-/**
- * Infer error code from error message
- */
 function inferErrorCode(message: string): string {
   const lower = message.toLowerCase();
 
@@ -229,19 +212,24 @@ function inferErrorCode(message: string): string {
 }
 
 /**
- * Get failure statistics
+ * Get failure statistics (prototype-safe accumulation).
  */
 export function getFailureStats(failures: FailedFile[]): {
   total: number;
   byCode: Record<string, number>;
   copiedCount: number;
 } {
-  const byCode: Record<string, number> = {};
+  const counts = new Map<string, number>();
   let copiedCount = 0;
 
   for (const failure of failures) {
-    byCode[failure.errorCode] = (byCode[failure.errorCode] || 0) + 1;
+    counts.set(failure.errorCode, (counts.get(failure.errorCode) ?? 0) + 1);
     if (failure.copied) copiedCount++;
+  }
+
+  const byCode = Object.create(null) as Record<string, number>;
+  for (const [code, count] of counts) {
+    byCode[code] = count;
   }
 
   return {

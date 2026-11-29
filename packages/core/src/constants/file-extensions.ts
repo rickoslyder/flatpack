@@ -1,202 +1,48 @@
 /**
  * File extension mappings and classification
+ * Derived directly from canonical extension policy tables (null-prototype maps
+ * to prevent Object.prototype lookups on untrusted extension strings).
  */
 
 import type { FileTier } from "../types/index.js";
+import {
+  FILE_EXTENSION_POLICY_ENTRIES,
+  BINARY_UNSUPPORTED_EXTENSIONS,
+} from "../state/index.js";
 
-/** Mapping of extensions to their processing tier */
-export const EXTENSION_TIER_MAP: Record<string, FileTier> = {
-  // Tier 1: Passthrough (text-based, wrapped in Markdown)
-  // Plain text
-  txt: "passthrough",
-  // Markdown
-  md: "passthrough",
-  mdx: "passthrough",
-  // Data formats
-  json: "passthrough",
-  yaml: "passthrough",
-  yml: "passthrough",
-  xml: "passthrough",
-  csv: "passthrough",
-  tsv: "passthrough",
-  // Config files
-  ini: "passthrough",
-  toml: "passthrough",
-  env: "passthrough",
-  conf: "passthrough",
-  cfg: "passthrough",
-  // Code files
-  py: "passthrough",
-  js: "passthrough",
-  ts: "passthrough",
-  jsx: "passthrough",
-  tsx: "passthrough",
-  go: "passthrough",
-  rs: "passthrough",
-  java: "passthrough",
-  c: "passthrough",
-  cpp: "passthrough",
-  h: "passthrough",
-  hpp: "passthrough",
-  rb: "passthrough",
-  php: "passthrough",
-  swift: "passthrough",
-  kt: "passthrough",
-  sql: "passthrough",
-  sh: "passthrough",
-  bash: "passthrough",
-  zsh: "passthrough",
-  ps1: "passthrough",
-  r: "passthrough",
-  scala: "passthrough",
-  lua: "passthrough",
-  pl: "passthrough",
-  m: "passthrough",
-  css: "passthrough",
-  scss: "passthrough",
-  sass: "passthrough",
-  less: "passthrough",
+function createNullProtoRecord<T>(): Record<string, T> {
+  return Object.create(null) as Record<string, T>;
+}
 
-  // Tier 2: Conversion required
-  pdf: "conversion",
-  docx: "conversion",
-  doc: "conversion",
-  xlsx: "conversion",
-  xls: "conversion",
-  pptx: "conversion",
-  ppt: "conversion",
-  html: "conversion",
-  htm: "conversion",
-  rtf: "conversion",
-  epub: "conversion",
+const extensionTierMap = createNullProtoRecord<FileTier>();
+const extensionLanguageMap = createNullProtoRecord<string>();
+const codeExtensions = new Set<string>();
+const dataExtensions = new Set<string>();
 
-  // Tier 3: OCR required
-  png: "ocr",
-  jpg: "ocr",
-  jpeg: "ocr",
-  gif: "ocr",
-  webp: "ocr",
-  tiff: "ocr",
-  tif: "ocr",
-  bmp: "ocr",
-};
+for (const entry of FILE_EXTENSION_POLICY_ENTRIES) {
+  extensionTierMap[entry.extension] = entry.tier;
+  if (entry.isCode) {
+    codeExtensions.add(entry.extension);
+  }
+  if (entry.isData) {
+    dataExtensions.add(entry.extension);
+  }
+  if (entry.language) {
+    extensionLanguageMap[entry.extension] = entry.language;
+  }
+}
+
+/** Mapping of extensions to their processing tier (null-prototype safe) */
+export const EXTENSION_TIER_MAP: Record<string, FileTier> = extensionTierMap;
 
 /** Extensions that are code files (for syntax highlighting hints) */
-export const CODE_EXTENSIONS = new Set([
-  "py",
-  "js",
-  "ts",
-  "jsx",
-  "tsx",
-  "go",
-  "rs",
-  "java",
-  "c",
-  "cpp",
-  "h",
-  "hpp",
-  "rb",
-  "php",
-  "swift",
-  "kt",
-  "sql",
-  "sh",
-  "bash",
-  "zsh",
-  "ps1",
-  "r",
-  "scala",
-  "lua",
-  "pl",
-  "m",
-  "css",
-  "scss",
-  "sass",
-  "less",
-]);
+export const CODE_EXTENSIONS: Set<string> = codeExtensions;
 
-/** Language hints for code block syntax highlighting */
-export const EXTENSION_LANGUAGE_MAP: Record<string, string> = {
-  py: "python",
-  js: "javascript",
-  ts: "typescript",
-  jsx: "jsx",
-  tsx: "tsx",
-  go: "go",
-  rs: "rust",
-  java: "java",
-  c: "c",
-  cpp: "cpp",
-  h: "c",
-  hpp: "cpp",
-  rb: "ruby",
-  php: "php",
-  swift: "swift",
-  kt: "kotlin",
-  sql: "sql",
-  sh: "bash",
-  bash: "bash",
-  zsh: "zsh",
-  ps1: "powershell",
-  r: "r",
-  scala: "scala",
-  lua: "lua",
-  pl: "perl",
-  m: "matlab",
-  css: "css",
-  scss: "scss",
-  sass: "sass",
-  less: "less",
-  json: "json",
-  yaml: "yaml",
-  yml: "yaml",
-  xml: "xml",
-  html: "html",
-  htm: "html",
-  md: "markdown",
-  mdx: "mdx",
-  toml: "toml",
-  ini: "ini",
-};
+/** Language hints for code block syntax highlighting (null-prototype safe) */
+export const EXTENSION_LANGUAGE_MAP: Record<string, string> = extensionLanguageMap;
 
 /** Data format extensions (for special handling) */
-export const DATA_EXTENSIONS = new Set([
-  "json",
-  "yaml",
-  "yml",
-  "xml",
-  "csv",
-  "tsv",
-]);
+export const DATA_EXTENSIONS: Set<string> = dataExtensions;
 
 /** Binary/unsupported extensions */
-export const BINARY_EXTENSIONS = new Set([
-  "exe",
-  "dll",
-  "so",
-  "dylib",
-  "bin",
-  "o",
-  "obj",
-  "class",
-  "pyc",
-  "pyo",
-  "wasm",
-  "zip",
-  "tar",
-  "gz",
-  "rar",
-  "7z",
-  "iso",
-  "dmg",
-  "mp3",
-  "wav",
-  "m4a",
-  "ogg",
-  "flac",
-  "mp4",
-  "mov",
-  "avi",
-  "mkv",
-  "webm",
-]);
+export const BINARY_EXTENSIONS: Set<string> = new Set(BINARY_UNSUPPORTED_EXTENSIONS);

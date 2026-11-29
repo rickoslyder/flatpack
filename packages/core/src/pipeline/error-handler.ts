@@ -1,5 +1,6 @@
 /**
  * Error handling and recovery
+ * Enforces canonical ERROR_POLICY_TABLE (single source of truth).
  */
 
 import type {
@@ -10,18 +11,19 @@ import type {
   ProcessingError,
   ErrorContext,
 } from "../types/index.js";
+import { getErrorPolicy } from "../state/index.js";
 
 /**
- * Normalize an error to ProcessingError format
+ * Normalize an error to ProcessingError format using canonical ERROR_POLICY_TABLE.
  */
 export function normalizeError(
   error: unknown,
   filePath?: string
 ): ProcessingError {
   if (error instanceof Error) {
-    // Check if it's already a FlatpackError
     if ("code" in error && "severity" in error) {
       const flatpackError = error as FlatpackError;
+      const policy = getErrorPolicy(flatpackError.code);
       return {
         code: flatpackError.code,
         message: flatpackError.message,
@@ -29,33 +31,34 @@ export function normalizeError(
         filePath: flatpackError.filePath || filePath,
         stack: flatpackError.stack,
         timestamp: new Date(),
-        recoverable: isRecoverable(flatpackError.code),
-        suggestedActions: getSuggestedActions(flatpackError.code),
+        recoverable: policy.recoverable,
+        suggestedActions: [...policy.suggestedActions],
       };
     }
 
-    // Regular Error
+    const inferredCode = inferErrorCode(error);
+    const policy = getErrorPolicy(inferredCode);
     return {
-      code: inferErrorCode(error),
+      code: inferredCode,
       message: error.message,
-      severity: "error",
+      severity: policy.defaultSeverity,
       filePath,
       stack: error.stack,
       timestamp: new Date(),
-      recoverable: true,
-      suggestedActions: ["skip", "retry"],
+      recoverable: policy.recoverable,
+      suggestedActions: [...policy.suggestedActions],
     };
   }
 
-  // Unknown error type
+  const fallbackPolicy = getErrorPolicy("UNKNOWN");
   return {
     code: "UNKNOWN",
     message: String(error),
-    severity: "error",
+    severity: fallbackPolicy.defaultSeverity,
     filePath,
     timestamp: new Date(),
-    recoverable: true,
-    suggestedActions: ["skip", "retry", "abort"],
+    recoverable: fallbackPolicy.recoverable,
+    suggestedActions: [...fallbackPolicy.suggestedActions],
   };
 }
 
@@ -103,43 +106,17 @@ function inferErrorCode(error: Error): FlatpackErrorCode {
 }
 
 /**
- * Check if an error is recoverable
+ * Check if an error is recoverable (canonical table lookup).
  */
 export function isRecoverable(code: FlatpackErrorCode): boolean {
-  const unrecoverable: FlatpackErrorCode[] = [
-    "DISK_FULL",
-    "OUT_OF_MEMORY",
-  ];
-  return !unrecoverable.includes(code);
+  return getErrorPolicy(code).recoverable;
 }
 
 /**
- * Get suggested actions for an error
+ * Get suggested actions for an error (canonical table lookup).
  */
 export function getSuggestedActions(code: FlatpackErrorCode): ErrorAction[] {
-  switch (code) {
-    case "DISK_FULL":
-    case "OUT_OF_MEMORY":
-      return ["abort"];
-
-    case "COPY_PROTECTED":
-    case "CORRUPTED_FILE":
-    case "UNSUPPORTED_FORMAT":
-      return ["skip"];
-
-    case "FILE_NOT_FOUND":
-    case "PERMISSION_DENIED":
-    case "TIMEOUT":
-      return ["skip", "retry"];
-
-    case "CONVERSION_FAILED":
-    case "OCR_FAILED":
-    case "ENCODING_ERROR":
-      return ["skip", "retry"];
-
-    default:
-      return ["skip", "retry", "abort"];
-  }
+  return [...getErrorPolicy(code).suggestedActions];
 }
 
 /**
@@ -166,64 +143,40 @@ export class ErrorCollector {
   private maxErrors: number;
 
   constructor(maxErrors: number = 100) {
-    this.maxErrors = maxErrors;
+    this.maxErrors = Math.max(1, Math.floor(maxErrors));
   }
 
-  /**
-   * Add an error
-   */
   add(error: unknown, filePath?: string): void {
     if (this.errors.length >= this.maxErrors) {
-      return; // Prevent memory issues with too many errors
+      return;
     }
     this.errors.push(normalizeError(error, filePath));
   }
 
-  /**
-   * Get all errors
-   */
   getAll(): ProcessingError[] {
     return [...this.errors];
   }
 
-  /**
-   * Get errors by severity
-   */
   getBySeverity(severity: ErrorSeverity): ProcessingError[] {
     return this.errors.filter((e) => e.severity === severity);
   }
 
-  /**
-   * Get error count
-   */
   get count(): number {
     return this.errors.length;
   }
 
-  /**
-   * Check if any critical errors
-   */
   hasCritical(): boolean {
     return this.errors.some((e) => e.severity === "critical");
   }
 
-  /**
-   * Check if should abort
-   */
   shouldAbort(): boolean {
     return this.errors.some((e) => !e.recoverable);
   }
 
-  /**
-   * Clear all errors
-   */
   clear(): void {
     this.errors = [];
   }
 
-  /**
-   * Get summary
-   */
   getSummary(): {
     total: number;
     byCode: Record<string, number>;
@@ -231,14 +184,14 @@ export class ErrorCollector {
     recoverable: number;
     unrecoverable: number;
   } {
-    const byCode: Record<string, number> = {};
-    const bySeverity: Record<string, number> = {};
+    const codeCounts = new Map<string, number>();
+    const severityCounts = new Map<string, number>();
     let recoverable = 0;
     let unrecoverable = 0;
 
     for (const error of this.errors) {
-      byCode[error.code] = (byCode[error.code] || 0) + 1;
-      bySeverity[error.severity] = (bySeverity[error.severity] || 0) + 1;
+      codeCounts.set(error.code, (codeCounts.get(error.code) ?? 0) + 1);
+      severityCounts.set(error.severity, (severityCounts.get(error.severity) ?? 0) + 1);
 
       if (error.recoverable) {
         recoverable++;
@@ -246,6 +199,12 @@ export class ErrorCollector {
         unrecoverable++;
       }
     }
+
+    const byCode = Object.create(null) as Record<string, number>;
+    for (const [k, v] of codeCounts) byCode[k] = v;
+
+    const bySeverity = Object.create(null) as Record<string, number>;
+    for (const [k, v] of severityCounts) bySeverity[k] = v;
 
     return {
       total: this.errors.length,
@@ -258,33 +217,54 @@ export class ErrorCollector {
 }
 
 /**
- * Retry wrapper for operations
+ * Retry wrapper for operations with AbortSignal cancellation support.
  */
 export async function withRetry<T>(
   operation: () => Promise<T>,
   maxRetries: number = 3,
-  delayMs: number = 1000
+  delayMs: number = 1000,
+  signal?: AbortSignal
 ): Promise<T> {
+  const attempts = Math.max(1, Math.floor(maxRetries));
   let lastError: unknown;
 
-  for (let attempt = 0; attempt < maxRetries; attempt++) {
+  for (let attempt = 0; attempt < attempts; attempt++) {
+    if (signal?.aborted) {
+      throw new Error("Processing aborted");
+    }
+
     try {
       return await operation();
     } catch (error) {
       lastError = error;
 
-      // Check if error is retryable
       const normalized = normalizeError(error);
       if (!normalized.recoverable) {
         throw error;
       }
 
-      // Wait before retry
-      if (attempt < maxRetries - 1) {
-        await new Promise((resolve) => setTimeout(resolve, delayMs * (attempt + 1)));
+      if (attempt < attempts - 1) {
+        await delayWithAbort(delayMs * (attempt + 1), signal);
       }
     }
   }
 
   throw lastError;
+}
+
+function delayWithAbort(ms: number, signal?: AbortSignal): Promise<void> {
+  if (signal?.aborted) {
+    return Promise.reject(new Error("Processing aborted"));
+  }
+  return new Promise<void>((resolve, reject) => {
+    const onAbort = () => {
+      clearTimeout(timer);
+      reject(new Error("Processing aborted"));
+    };
+    const timer = setTimeout(() => {
+      signal?.removeEventListener("abort", onAbort);
+      resolve();
+    }, Math.max(0, ms));
+    signal?.addEventListener("abort", onAbort, { once: true });
+  });
 }

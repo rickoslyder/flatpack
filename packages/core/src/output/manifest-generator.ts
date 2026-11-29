@@ -1,6 +1,6 @@
 /**
  * Manifest generator
- * Creates FLATPACK_MANIFEST.json with file mapping and statistics
+ * Creates FLATPACK_MANIFEST.json with accurate file mapping, failure accounting, and statistics.
  */
 
 import type {
@@ -26,7 +26,29 @@ export interface ManifestOptions {
 }
 
 /**
- * Generate the manifest from a processing plan and results
+ * Emitted part metadata for a chunked file
+ */
+export interface ChunkPartResult {
+  outputName: string;
+  wordCount: number;
+  outputSize: number;
+  partNumber: number;
+}
+
+/**
+ * Result of processing a single file
+ */
+export interface FileResult {
+  success: boolean;
+  wordCount: number;
+  outputSize: number;
+  totalParts?: number;
+  chunkParts?: ChunkPartResult[];
+  error?: string;
+}
+
+/**
+ * Generate the manifest from a processing plan and optional per-file execution results.
  */
 export function generateManifest(
   plan: ProcessingPlan,
@@ -36,49 +58,105 @@ export function generateManifest(
 ): FlatpackManifest {
   const entries: ManifestFileEntry[] = [];
   const processedAt = options.endTime || new Date();
-  const duration = processedAt.getTime() - options.startTime.getTime();
+  const duration = Math.max(0, processedAt.getTime() - options.startTime.getTime());
 
-  // Process each planned file
+  // Record emitted bundle word counts keyed by lowercased bundle outputName so
+  // calculateManifestSummary counts each shared bundle output ONCE (never N×).
+  const bundleOutputWordCounts = new Map<string, number>();
+  const bundleById = new Map(plan.bundles.map((b) => [b.id, b]));
+  for (const bundle of plan.bundles) {
+    const bRes = results?.get(bundle.id);
+    if (bRes && bRes.success) {
+      bundleOutputWordCounts.set(bundle.outputName.toLowerCase(), bRes.wordCount);
+    }
+  }
+
   for (const planned of plan.files) {
-    const result = results?.get(planned.source.relativePath);
+    const directResult = results?.get(planned.source.relativePath);
+    const bundleResult = planned.bundleId ? results?.get(planned.bundleId) : undefined;
+
+    const hasError = directResult
+      ? Boolean(directResult.error) || directResult.success === false
+      : bundleResult
+      ? Boolean(bundleResult.error) || bundleResult.success === false
+      : false;
+
+    const errorMessage = directResult?.error ?? (hasError ? bundleResult?.error : undefined);
+    const warningsList =
+      planned.source.warnings.length > 0
+        ? planned.source.warnings.map((w) => w.message)
+        : undefined;
+
+    // Emit one manifest entry per actual chunk part when runtime chunking produced multiple files
+    if (!hasError && directResult?.chunkParts && directResult.chunkParts.length > 1) {
+      const totalParts = directResult.chunkParts.length;
+      for (const part of directResult.chunkParts) {
+        const chunkEntry: ManifestFileEntry = {
+          originalPath: planned.source.relativePath,
+          originalName: planned.source.name,
+          outputName: part.outputName,
+          action: "chunk",
+          wordCount: part.wordCount,
+          outputSize: part.outputSize,
+          partNumber: part.partNumber,
+          totalParts,
+        };
+        if (warningsList) {
+          chunkEntry.warnings = warningsList;
+        }
+        entries.push(chunkEntry);
+      }
+      continue;
+    }
+
+    const effectiveParts = directResult?.totalParts ?? planned.chunkCount;
+    const entryWordCount = hasError
+      ? 0
+      : planned.action === "merge"
+      ? (directResult?.wordCount ?? planned.source.wordCount)
+      : (directResult?.wordCount ?? planned.source.wordCount);
+    const entryOutputSize = hasError
+      ? 0
+      : planned.action === "merge"
+      ? (directResult?.outputSize ?? 0)
+      : (directResult?.outputSize ?? 0);
 
     const entry: ManifestFileEntry = {
       originalPath: planned.source.relativePath,
       originalName: planned.source.name,
       outputName: planned.outputName,
-      action: planned.action,
-      wordCount: result?.wordCount ?? planned.source.wordCount,
-      outputSize: result?.outputSize ?? 0,
+      action: hasError
+        ? "fail"
+        : effectiveParts && effectiveParts > 1 && planned.action !== "merge"
+        ? "chunk"
+        : planned.action,
+      wordCount: entryWordCount,
+      outputSize: entryOutputSize,
     };
 
-    // Add chunking info
-    if (planned.chunkCount && planned.chunkCount > 1) {
-      entry.totalParts = planned.chunkCount;
-      entry.partNumber = 1; // First part
+    if (!hasError && effectiveParts && effectiveParts > 1 && planned.action !== "merge") {
+      entry.totalParts = effectiveParts;
+      entry.partNumber = 1;
     }
 
-    // Add bundle info
     if (planned.bundleId) {
-      const bundle = plan.bundles.find((b) => b.id === planned.bundleId);
+      const bundle = bundleById.get(planned.bundleId);
       if (bundle) {
         entry.mergedFrom = bundle.files.map((f) => f.source.relativePath);
       }
     }
 
-    // Add warnings
-    if (planned.source.warnings.length > 0) {
-      entry.warnings = planned.source.warnings.map((w) => w.message);
+    if (warningsList) {
+      entry.warnings = warningsList;
     }
 
-    // Add error
-    if (result?.error) {
-      entry.error = result.error;
+    if (errorMessage) {
+      entry.error = errorMessage;
     }
 
     entries.push(entry);
   }
 
-  // Add skipped/failed files
   for (const skipped of plan.skipped) {
     entries.push({
       originalPath: skipped.source.relativePath,
@@ -91,16 +169,14 @@ export function generateManifest(
     });
   }
 
-  // Generate settings
   const settings: ManifestSettings = {
     pathSeparator: config.pathSeparator,
     pdfHandling: config.pdfHandling,
-    ignorePatterns: config.ignorePatterns,
+    ignorePatterns: [...config.ignorePatterns],
     softWarningThreshold: config.softWarningThreshold,
   };
 
-  // Calculate summary
-  const summary = calculateManifestSummary(entries, duration);
+  const summary = calculateManifestSummary(entries, duration, bundleOutputWordCounts);
 
   return {
     version: MANIFEST_VERSION,
@@ -114,21 +190,16 @@ export function generateManifest(
 }
 
 /**
- * Result of processing a single file
- */
-export interface FileResult {
-  success: boolean;
-  wordCount: number;
-  outputSize: number;
-  error?: string;
-}
-
-/**
- * Calculate manifest summary from entries
+ * Calculate manifest summary from entries.
+ * - Failed/skipped entries are counted under `failed` and NEVER inflate `totalOutputFiles`.
+ * - Shared bundle output files are deduplicated so `totalWordCount` counts each emitted
+ *   bundle ONCE instead of multiplying by the number of constituent files.
+ * - Multi-part chunk entries sharing one `originalPath` count as 1 input file and N outputs.
  */
 function calculateManifestSummary(
   entries: ManifestFileEntry[],
-  duration: number
+  duration: number,
+  bundleOutputWordCounts?: ReadonlyMap<string, number>
 ): ManifestSummary {
   let totalInputFiles = 0;
   let totalOutputFiles = 0;
@@ -140,39 +211,79 @@ function calculateManifestSummary(
   let ocrd = 0;
   let failed = 0;
 
+  const seenInputs = new Set<string>();
   const outputNames = new Set<string>();
+  const countedBundleOutputs = new Set<string>();
+  const chunkEntryCounts = new Map<string, number>();
 
   for (const entry of entries) {
-    totalInputFiles++;
-    totalWordCount += entry.wordCount;
+    if (entry.action === "chunk" && !entry.error) {
+      chunkEntryCounts.set(
+        entry.originalPath,
+        (chunkEntryCounts.get(entry.originalPath) ?? 0) + 1
+      );
+    }
+  }
 
-    if (!outputNames.has(entry.outputName)) {
-      outputNames.add(entry.outputName);
+  for (const entry of entries) {
+    const isNewInput = !seenInputs.has(entry.originalPath);
+    if (isNewInput) {
+      seenInputs.add(entry.originalPath);
+      totalInputFiles++;
+    }
+
+    if (entry.action === "fail" || entry.action === "skip" || entry.error) {
+      if (isNewInput) {
+        failed++;
+      }
+      continue;
+    }
+
+    const lowerOutput = entry.outputName.toLowerCase();
+    const isNewOutput = !outputNames.has(lowerOutput);
+    if (isNewOutput) {
+      outputNames.add(lowerOutput);
       totalOutputFiles++;
+    }
+
+    if (entry.action === "merge") {
+      if (bundleOutputWordCounts && bundleOutputWordCounts.has(lowerOutput)) {
+        if (!countedBundleOutputs.has(lowerOutput)) {
+          countedBundleOutputs.add(lowerOutput);
+          totalWordCount += bundleOutputWordCounts.get(lowerOutput)!;
+        }
+      } else {
+        totalWordCount += entry.wordCount;
+      }
+    } else {
+      totalWordCount += entry.wordCount;
     }
 
     switch (entry.action) {
       case "keep":
-        passedThrough++;
+        if (isNewInput) passedThrough++;
         break;
       case "convert":
-        converted++;
+        if (isNewInput) converted++;
         break;
       case "chunk":
-        chunked++;
-        if (entry.totalParts) {
-          totalOutputFiles += entry.totalParts - 1;
+        if (isNewInput) {
+          chunked++;
+          // Only extrapolate totalParts - 1 when plan-only manifest emitted a single summary entry
+          if (
+            entry.totalParts &&
+            entry.totalParts > 1 &&
+            (chunkEntryCounts.get(entry.originalPath) ?? 0) === 1
+          ) {
+            totalOutputFiles += entry.totalParts - 1;
+          }
         }
         break;
       case "merge":
-        merged++;
+        if (isNewInput) merged++;
         break;
       case "ocr":
-        ocrd++;
-        break;
-      case "fail":
-      case "skip":
-        failed++;
+        if (isNewInput) ocrd++;
         break;
     }
   }
@@ -191,45 +302,34 @@ function calculateManifestSummary(
   };
 }
 
-/**
- * Serialize manifest to JSON
- */
 export function serializeManifest(manifest: FlatpackManifest): string {
   return JSON.stringify(manifest, null, 2);
 }
 
-/**
- * Parse manifest from JSON
- */
 export function parseManifest(json: string): FlatpackManifest {
   const parsed = JSON.parse(json) as FlatpackManifest;
 
-  // Validate version
-  if (!parsed.version) {
+  if (!parsed || typeof parsed !== "object" || !parsed.version) {
     throw new Error("Invalid manifest: missing version");
   }
 
   return parsed;
 }
 
-/**
- * Get files that failed from manifest
- */
 export function getFailedFiles(manifest: FlatpackManifest): ManifestFileEntry[] {
   return manifest.files.filter(
-    (f) => f.action === "fail" || f.action === "skip" || f.error
+    (f) => f.action === "fail" || f.action === "skip" || Boolean(f.error)
   );
 }
 
-/**
- * Get processing statistics from manifest
- */
 export function getStatistics(manifest: FlatpackManifest): {
   successRate: number;
   averageWordCount: number;
   compressionRatio: number;
 } {
-  const successful = manifest.files.filter((f) => !f.error).length;
+  const successful = manifest.files.filter(
+    (f) => f.action !== "fail" && f.action !== "skip" && !f.error
+  ).length;
   const total = manifest.files.length;
 
   return {

@@ -1,10 +1,10 @@
 /**
  * Tier optimizer
- * Analyzes whether content fits within tier limits
+ * Analyzes whether content fits within canonical NotebookLM tier limits
  */
 
-import type { AnalyzedFile, FlatpackConfig, NotebookTier } from "../types/index.js";
-import { TIER_LIMITS, WARNING_THRESHOLDS } from "../constants/index.js";
+import type { AnalyzedFile, FlatpackConfig, NotebookTier, TierLimits } from "../types/index.js";
+import { PROCESSING_LIMITS, TIER_LIMITS, WARNING_THRESHOLDS } from "../constants/index.js";
 import { estimateChunkCount } from "../processors/index.js";
 
 /**
@@ -14,7 +14,7 @@ export interface TierAnalysis {
   /** Current tier */
   tier: NotebookTier;
   /** Tier limits */
-  limits: typeof TIER_LIMITS.pro;
+  limits: TierLimits;
   /** Whether content fits in tier */
   fitsInTier: boolean;
   /** Estimated output source count */
@@ -50,7 +50,7 @@ export interface TierWarning {
 }
 
 /**
- * Analyze content against tier limits
+ * Analyze content against tier limits deterministically.
  */
 export function analyzeTierFit(
   files: AnalyzedFile[],
@@ -60,43 +60,52 @@ export function analyzeTierFit(
   const limits = TIER_LIMITS[tier];
   const warnings: TierWarning[] = [];
 
-  // Count processable files
-  const processableFiles = files.filter(
-    (f) => !f.isDirectory && f.tier !== "unsupported"
-  );
+  // Processable files sorted deterministically
+  const processableFiles = files
+    .filter((f) => !f.isDirectory && f.tier !== "unsupported")
+    .sort((a, b) => a.relativePath.localeCompare(b.relativePath));
 
-  // Calculate total words and find oversized files
   let totalWordCount = 0;
   const oversizedFiles: OversizedFile[] = [];
   let additionalSourcesFromChunking = 0;
 
+  const effectiveMaxWords = Math.min(
+    PROCESSING_LIMITS.CHUNK_THRESHOLD,
+    limits.maxWordsPerSource
+  );
+
   for (const file of processableFiles) {
     totalWordCount += file.wordCount;
 
-    if (file.wordCount > limits.maxWordsPerSource) {
-      const chunks = estimateChunkCount(file.wordCount, limits.maxWordsPerSource);
+    const exceedsWords = file.wordCount > effectiveMaxWords;
+    const exceedsChars =
+      file.tier === "passthrough" && file.size > PROCESSING_LIMITS.MAX_CHARS_PER_CHUNK;
+
+    if (exceedsWords || exceedsChars) {
+      const wordChunks = exceedsWords
+        ? estimateChunkCount(file.wordCount, effectiveMaxWords)
+        : 1;
+      const charChunks = exceedsChars
+        ? Math.max(2, Math.ceil(file.size / (PROCESSING_LIMITS.MAX_CHARS_PER_CHUNK * 0.9)))
+        : 1;
+      const chunks = Math.max(wordChunks, charChunks);
       oversizedFiles.push({
         path: file.relativePath,
         wordCount: file.wordCount,
         estimatedChunks: chunks,
       });
-      // Chunked file creates extra sources
-      additionalSourcesFromChunking += chunks - 1;
+      additionalSourcesFromChunking += Math.max(0, chunks - 1);
     }
   }
 
-  // Estimate source count
   const baseSourceCount = processableFiles.length;
   const estimatedSourceCount = baseSourceCount + additionalSourcesFromChunking;
 
-  // Calculate usage
-  const sourceUsagePercent = (estimatedSourceCount / limits.maxSources) * 100;
+  const sourceUsagePercent =
+    limits.maxSources > 0 ? (estimatedSourceCount / limits.maxSources) * 100 : 100;
   const fitsInTier = estimatedSourceCount <= limits.maxSources;
-
-  // Determine if bundling is needed
   const needsBundling = estimatedSourceCount > limits.maxSources;
 
-  // Generate warnings
   if (oversizedFiles.length > 0) {
     warnings.push({
       code: "oversized_files",
@@ -128,7 +137,6 @@ export function analyzeTierFit(
     });
   }
 
-  // Check for OCR files
   const ocrFiles = processableFiles.filter((f) => f.requiresOcr);
   if (ocrFiles.length >= WARNING_THRESHOLDS.OCR_FILES_WARNING) {
     warnings.push({
@@ -206,7 +214,6 @@ export function calculateBundlingNeed(
   }
 
   const excessSources = currentSourceCount - limit;
-  // We need to reduce by at least this many, plus some buffer
   const targetReduction = Math.ceil(excessSources * 1.1);
 
   return {

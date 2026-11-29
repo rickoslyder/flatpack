@@ -1,6 +1,6 @@
 /**
- * Output writer interface
- * Platform-specific implementations in desktop/web packages
+ * Output writer interface and pure output preparation helpers.
+ * Enforces safe relative paths, bundle/chunk emission, and case-insensitive uniqueness.
  */
 
 import type {
@@ -9,6 +9,7 @@ import type {
   FailedFile,
 } from "../types/index.js";
 import { OUTPUT_FILES } from "../constants/index.js";
+import { assertSafeRelativePath, hasUnsafeControlChars, utf8ByteLength } from "../utils/index.js";
 
 /**
  * Configuration for output writing
@@ -51,47 +52,31 @@ export type OutputProgress = (
  * Abstract output writer interface - implemented by platform adapters
  */
 export interface OutputWriter {
-  /**
-   * Write all output files
-   */
   writeAll(
     files: OutputFile[],
     config: OutputConfig,
-    onProgress?: OutputProgress
+    onProgress?: OutputProgress,
+    signal?: AbortSignal
   ): Promise<void>;
 
-  /**
-   * Write a single file
-   */
   writeFile(
     path: string,
     content: string | Uint8Array,
     outputPath: string
   ): Promise<void>;
 
-  /**
-   * Create output directory
-   */
   createDirectory(path: string): Promise<void>;
 
-  /**
-   * Copy a file to output
-   */
   copyFile(sourcePath: string, destPath: string): Promise<void>;
 
-  /**
-   * Create ZIP archive from files
-   */
   createZip?(files: OutputFile[], outputPath: string): Promise<Uint8Array>;
 
-  /**
-   * Check if path exists
-   */
   exists(path: string): Promise<boolean>;
 }
 
 /**
- * Prepare output files from processing results
+ * Prepare validated, collision-free output files from processing results
+ * (including individual files, chunked parts, merged bundles, manifest, structure, and failure report).
  */
 export function prepareOutputFiles(
   plan: ProcessingPlan,
@@ -100,45 +85,66 @@ export function prepareOutputFiles(
   failures: FailedFile[],
   manifestJson: string,
   structureContent: string,
-  failuresReport: string
+  failuresReport: string,
+  chunkedOutputs?: Map<string, Array<{ outputPath: string; content: string }>>
 ): OutputFile[] {
   const files: OutputFile[] = [];
+  const emittedLowerPaths = new Set<string>();
 
-  // Add processed files
+  const pushUniqueOutput = (rawPath: string, content: string): void => {
+    const safePath = assertSafeRelativePath(rawPath, "output path");
+    const lower = safePath.toLowerCase();
+    if (emittedLowerPaths.has(lower)) {
+      return;
+    }
+    emittedLowerPaths.add(lower);
+    files.push({
+      path: safePath,
+      content,
+      isBinary: false,
+    });
+  };
+
+  // Add individual and chunked files
   for (const planned of plan.files) {
-    if (planned.action === "fail" || planned.action === "skip") continue;
+    if (planned.action === "fail" || planned.action === "skip" || planned.action === "merge") {
+      continue;
+    }
+
+    const chunks = chunkedOutputs?.get(planned.source.relativePath);
+    if (chunks && chunks.length > 0) {
+      for (const chunk of chunks) {
+        pushUniqueOutput(chunk.outputPath, chunk.content);
+      }
+      continue;
+    }
 
     const content = processedContents.get(planned.source.relativePath);
-    if (content) {
-      files.push({
-        path: planned.outputPath,
-        content,
-        isBinary: false,
-      });
+    if (content !== undefined) {
+      pushUniqueOutput(planned.outputPath, content);
+    }
+  }
+
+  // Add bundle outputs (fixing dropped bundles bug!)
+  for (const bundle of plan.bundles) {
+    const bundleContent = processedContents.get(bundle.id);
+    if (bundleContent !== undefined) {
+      pushUniqueOutput(bundle.outputName, bundleContent);
     }
   }
 
   // Add manifest
-  files.push({
-    path: OUTPUT_FILES.MANIFEST,
-    content: manifestJson,
-    isBinary: false,
-  });
+  pushUniqueOutput(OUTPUT_FILES.MANIFEST, manifestJson);
 
   // Add structure file
-  files.push({
-    path: OUTPUT_FILES.MASTER_STRUCTURE,
-    content: structureContent,
-    isBinary: false,
-  });
+  pushUniqueOutput(OUTPUT_FILES.MASTER_STRUCTURE, structureContent);
 
   // Add failures report if there are failures
   if (failures.length > 0) {
-    files.push({
-      path: `${OUTPUT_FILES.FAILURES_FOLDER}/${OUTPUT_FILES.FAILURES_REPORT}`,
-      content: failuresReport,
-      isBinary: false,
-    });
+    pushUniqueOutput(
+      `${OUTPUT_FILES.FAILURES_FOLDER}/${OUTPUT_FILES.FAILURES_REPORT}`,
+      failuresReport
+    );
   }
 
   return files;
@@ -153,30 +159,38 @@ export function getOutputFileNames(
   includeStructure: boolean = true
 ): string[] {
   const names: string[] = [];
-
-  // Processed files
   const seen = new Set<string>();
-  for (const planned of plan.files) {
-    if (planned.action === "fail" || planned.action === "skip") continue;
-    if (!seen.has(planned.outputPath)) {
-      names.push(planned.outputPath);
-      seen.add(planned.outputPath);
+
+  const addUnique = (name: string) => {
+    const lower = name.toLowerCase();
+    if (!seen.has(lower)) {
+      seen.add(lower);
+      names.push(name);
     }
+  };
+
+  for (const planned of plan.files) {
+    if (planned.action === "fail" || planned.action === "skip" || planned.action === "merge") {
+      continue;
+    }
+    addUnique(planned.outputPath);
   }
 
-  // Standard files
+  for (const bundle of plan.bundles) {
+    addUnique(bundle.outputName);
+  }
+
   if (includeManifest) {
-    names.push(OUTPUT_FILES.MANIFEST);
+    addUnique(OUTPUT_FILES.MANIFEST);
   }
   if (includeStructure) {
-    names.push(OUTPUT_FILES.MASTER_STRUCTURE);
+    addUnique(OUTPUT_FILES.MASTER_STRUCTURE);
   }
 
-  // Failures
   if (plan.skipped.length > 0) {
-    names.push(`${OUTPUT_FILES.FAILURES_FOLDER}/${OUTPUT_FILES.FAILURES_REPORT}`);
+    addUnique(`${OUTPUT_FILES.FAILURES_FOLDER}/${OUTPUT_FILES.FAILURES_REPORT}`);
     for (const skipped of plan.skipped) {
-      names.push(`${OUTPUT_FILES.FAILURES_FOLDER}/${skipped.source.name}`);
+      addUnique(`${OUTPUT_FILES.FAILURES_FOLDER}/${skipped.outputName}`);
     }
   }
 
@@ -192,12 +206,16 @@ export function validateOutputConfig(config: OutputConfig): {
 } {
   const errors: string[] = [];
 
-  if (!config.outputPath) {
+  if (!config.outputPath || config.outputPath.trim().length === 0) {
     errors.push("Output path is required");
-  }
-
-  if (config.outputPath && config.outputPath.includes("..")) {
-    errors.push("Output path cannot contain '..'");
+  } else {
+    if (hasUnsafeControlChars(config.outputPath)) {
+      errors.push("Output path cannot contain control or NUL characters");
+    }
+    const segments = config.outputPath.replace(/\\/g, "/").split("/");
+    if (segments.includes("..")) {
+      errors.push("Output path cannot contain '..'");
+    }
   }
 
   return {
@@ -207,14 +225,14 @@ export function validateOutputConfig(config: OutputConfig): {
 }
 
 /**
- * Estimate output size in bytes
+ * Estimate output size in bytes (accurate UTF-8 byte count for strings).
  */
 export function estimateOutputSize(files: OutputFile[]): number {
   let total = 0;
 
   for (const file of files) {
     if (typeof file.content === "string") {
-      total += file.content.length * 2; // UTF-16 estimation
+      total += utf8ByteLength(file.content);
     } else {
       total += file.content.byteLength;
     }

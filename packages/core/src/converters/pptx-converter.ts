@@ -1,26 +1,27 @@
 /**
  * PPTX/PPT to Markdown converter
- * Extracts slide text and speaker notes
+ * Validates ZIP bomb, entry-count, zip-slip, and extracted byte limits.
  */
 
 import type { ConversionResult, ConversionOptions, ConversionMetadata } from "./base-converter.js";
 import { successResult, failureResult } from "./base-converter.js";
-import { countWords } from "../utils/index.js";
+import { CANONICAL_ZIP_SAFETY_LIMITS } from "../state/index.js";
+import {
+  assertSafeZipArchive,
+  assertSafeZipEntryPath,
+  countWords,
+  readZipEntryTextBounded,
+  type StreamableZipEntry,
+} from "../utils/index.js";
+import { decodeHtmlEntities } from "./html-converter.js";
 
-/**
- * JSZip types
- */
 interface JSZipModule {
   loadAsync: (data: ArrayBuffer) => Promise<JSZipInstance>;
 }
 
 interface JSZipInstance {
-  files: Record<string, JSZipFile>;
-  file: (path: string) => JSZipFile | null;
-}
-
-interface JSZipFile {
-  async: (type: "string") => Promise<string>;
+  files: Record<string, StreamableZipEntry>;
+  file: (path: string) => StreamableZipEntry | null;
 }
 
 /**
@@ -32,7 +33,15 @@ export async function convertPptx(
   _options?: ConversionOptions
 ): Promise<ConversionResult> {
   try {
-    // Dynamic import of JSZip
+    if (content.byteLength > CANONICAL_ZIP_SAFETY_LIMITS.maxArchiveBytes) {
+      return failureResult(
+        `Presentation file size (${content.byteLength} bytes) exceeds safety limit`
+      );
+    }
+
+    // Unconditionally enforce ZIP safety (including rejecting SFX preambles & spoofed bombs)
+    assertSafeZipArchive(content);
+
     let JSZip: JSZipModule;
     try {
       const jszip = await import("jszip");
@@ -51,8 +60,25 @@ export async function convertPptx(
     const zip = await JSZip.loadAsync(arrayBuffer);
     const warnings: string[] = [];
     const slides: SlideContent[] = [];
+    let extractedBytes = 0;
 
-    // Find all slide files
+    const readBounded = async (entryPath: string): Promise<string | null> => {
+      const safePath = assertSafeZipEntryPath(entryPath);
+      const entry = zip.file(safePath);
+      if (!entry) return null;
+      const remaining = Math.max(
+        0,
+        CANONICAL_ZIP_SAFETY_LIMITS.maxTotalUncompressedBytes - extractedBytes
+      );
+      const { text, bytes } = await readZipEntryTextBounded(
+        entry,
+        CANONICAL_ZIP_SAFETY_LIMITS.maxEntryUncompressedBytes,
+        remaining
+      );
+      extractedBytes += bytes;
+      return text;
+    };
+
     const slideFiles = Object.keys(zip.files)
       .filter((name) => /^ppt\/slides\/slide\d+\.xml$/.test(name))
       .sort((a, b) => {
@@ -61,19 +87,17 @@ export async function convertPptx(
         return numA - numB;
       });
 
-    // Extract content from each slide
     for (const slideFile of slideFiles) {
       const slideNum = parseInt(slideFile.match(/slide(\d+)\.xml/)?.[1] || "0", 10);
 
-      const slideXml = await zip.file(slideFile)?.async("string");
+      const slideXml = await readBounded(slideFile);
       if (!slideXml) continue;
 
       const slideText = extractTextFromXml(slideXml);
 
-      // Try to get speaker notes
       const notesFile = `ppt/notesSlides/notesSlide${slideNum}.xml`;
       let notes = "";
-      const notesXml = await zip.file(notesFile)?.async("string");
+      const notesXml = await readBounded(notesFile);
       if (notesXml) {
         notes = extractTextFromXml(notesXml);
       }
@@ -85,15 +109,13 @@ export async function convertPptx(
       });
     }
 
-    // Try to get presentation title from core.xml
     let title: string | undefined;
-    const coreXml = await zip.file("docProps/core.xml")?.async("string");
+    const coreXml = await readBounded("docProps/core.xml");
     if (coreXml) {
       const titleMatch = coreXml.match(/<dc:title[^>]*>([^<]+)<\/dc:title>/);
-      title = titleMatch?.[1];
+      title = titleMatch?.[1] ? decodeHtmlEntities(titleMatch[1].trim()) : undefined;
     }
 
-    // Generate Markdown
     const markdown = generatePptxMarkdown(slides, title);
     const wordCount = countWords(markdown);
 
@@ -110,43 +132,30 @@ export async function convertPptx(
   }
 }
 
-/**
- * Slide content structure
- */
 interface SlideContent {
   number: number;
   text: string;
   notes: string;
 }
 
-/**
- * Extract text from OOXML content
- */
 function extractTextFromXml(xml: string): string {
-  // Extract text from <a:t> tags (text runs)
   const textMatches = xml.matchAll(/<a:t[^>]*>([^<]*)<\/a:t>/g);
   const textParts: string[] = [];
 
   for (const match of textMatches) {
-    const text = match[1] || "";
+    const text = decodeHtmlEntities(match[1] || "");
     if (text.trim()) {
       textParts.push(text);
     }
   }
 
-  // Also check for paragraph boundaries
-  const result = textParts.join(" ");
-
-  // Clean up whitespace
-  return result
+  return textParts
+    .join(" ")
     .replace(/\s+/g, " ")
     .replace(/\n\s*\n/g, "\n\n")
     .trim();
 }
 
-/**
- * Generate Markdown from slides
- */
 function generatePptxMarkdown(slides: SlideContent[], title?: string): string {
   const parts: string[] = [];
 
@@ -176,9 +185,6 @@ function generatePptxMarkdown(slides: SlideContent[], title?: string): string {
   return parts.join("\n");
 }
 
-/**
- * PPTX converter implementation
- */
 export const pptxConverter = {
   name: "pptx",
   extensions: ["pptx", "ppt"],

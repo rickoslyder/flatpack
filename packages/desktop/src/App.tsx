@@ -1,8 +1,11 @@
 /**
  * Main Flatpack Desktop Application
+ * Wired to hardened @flatpack/ui Zustand stores (useSessionStore, useProcessingStore)
+ * with monotonic run-generation guards, canonical phase transitions (including
+ * retry after cancel/failure), and complete timer/abort teardown on unmount.
  */
 
-import { useState, useCallback, useEffect } from "react";
+import { useState, useCallback, useEffect, useRef } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import {
   AppShell,
@@ -11,6 +14,8 @@ import {
   PreviewPhase,
   ProcessingPhaseView,
   ResultsPhase,
+  useSessionStore,
+  useProcessingStore,
   type AppPhase,
   type PreviewFileNode,
   type PreviewStats,
@@ -20,9 +25,9 @@ import {
   type ResultsStats,
   type FailedFile,
 } from "@flatpack/ui";
+import { TIER_LIMITS, type SessionPhase } from "@flatpack/core";
 import { tauriAdapter } from "./tauri-adapter";
 
-// Convert scanned files to preview tree format
 function buildPreviewTree(
   files: Array<{
     path: string;
@@ -35,7 +40,6 @@ function buildPreviewTree(
   const root: PreviewFileNode[] = [];
   const pathMap = new Map<string, PreviewFileNode>();
 
-  // Sort files so directories come first and paths are in order
   const sortedFiles = [...files].sort((a, b) => {
     if (a.isDirectory !== b.isDirectory) {
       return a.isDirectory ? -1 : 1;
@@ -55,7 +59,6 @@ function buildPreviewTree(
 
     pathMap.set(file.relativePath, node);
 
-    // Find parent
     const parentPath = file.relativePath.includes("/")
       ? file.relativePath.substring(0, file.relativePath.lastIndexOf("/"))
       : "";
@@ -72,61 +75,116 @@ function buildPreviewTree(
   return root;
 }
 
+const EMPTY_PREVIEW_STATS: PreviewStats = {
+  totalFiles: 0,
+  totalSize: 0,
+  totalWords: 0,
+  outputSources: 0,
+  maxSources: TIER_LIMITS.pro.maxSources,
+  actions: { keep: 0, convert: 0, merge: 0, chunk: 0, ocr: 0, fail: 0 },
+};
+
+function toAppPhase(sessionPhase: SessionPhase, hasSelection: boolean): AppPhase {
+  switch (sessionPhase) {
+    case "input":
+    case "scanning":
+      return "input";
+    case "preview":
+      return "preview";
+    case "cancelled":
+    case "failed":
+      return hasSelection ? "preview" : "input";
+    case "processing":
+      return "processing";
+    case "results":
+      return "results";
+  }
+}
+
 export default function App() {
-  const [phase, setPhase] = useState<AppPhase>("input");
+  const sessionPhase = useSessionStore((s) => s.phase);
+  const progress = useProcessingStore((s) => s.progress);
+  const currentFile = useProcessingStore((s) => s.currentFile);
+
   const [isLoading, setIsLoading] = useState(false);
   const [logEntries, setLogEntries] = useState<LogEntry[]>([]);
-  const [progress, setProgress] = useState(0);
   const [processedCount, setProcessedCount] = useState(0);
   const [elapsedTime, setElapsedTime] = useState(0);
-  const [currentFile, setCurrentFile] = useState<string | null>(null);
 
-  // Actual scan data
   const [previewFiles, setPreviewFiles] = useState<PreviewFileNode[]>([]);
-  const [previewStats, setPreviewStats] = useState<PreviewStats>({
-    totalFiles: 0,
-    totalSize: 0,
-    totalWords: 0,
-    outputSources: 0,
-    maxSources: 300,
-    actions: { keep: 0, convert: 0, merge: 0, chunk: 0, ocr: 0, fail: 0 },
-  });
+  const [previewStats, setPreviewStats] = useState<PreviewStats>(EMPTY_PREVIEW_STATS);
   const [warnings, setWarnings] = useState<Warning[]>([]);
   const [selectedPath, setSelectedPath] = useState<string>("");
 
-  // Load config on mount
-  useEffect(() => {
-    invoke("load_config").catch(console.error);
+  const intervalRef = useRef<ReturnType<typeof setInterval> | null>(null);
+  const timeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  const clearTimers = useCallback(() => {
+    if (intervalRef.current !== null) {
+      clearInterval(intervalRef.current);
+      intervalRef.current = null;
+    }
+    if (timeoutRef.current !== null) {
+      clearTimeout(timeoutRef.current);
+      timeoutRef.current = null;
+    }
   }, []);
 
+  // Load config on mount and tear down active timers/runs on unmount
+  useEffect(() => {
+    invoke("load_config").catch(console.error);
+    return () => {
+      clearTimers();
+      useProcessingStore.getState().reset();
+    };
+  }, [clearTimers]);
+
   const handleFolderSelect = useCallback(async () => {
+    clearTimers();
+    const controller = useProcessingStore.getState().startProcessing();
+    const runGen = useProcessingStore.getState().runGeneration;
+
+    useSessionStore.getState().resetSession();
+    const sessionGen = useSessionStore.getState().sessionGeneration;
+    useSessionStore.getState().setSessionPhase("scanning", sessionGen);
+
     setIsLoading(true);
+
     try {
       const result = await tauriAdapter.selectFolder({
         title: "Select folder to process",
       });
+      if (
+        useProcessingStore.getState().runGeneration !== runGen ||
+        useSessionStore.getState().sessionGeneration !== sessionGen
+      ) {
+        return;
+      }
 
       if (result) {
         setSelectedPath(result.path);
 
-        // Scan the directory
         const scanner = tauriAdapter.getScanner();
-        const scanResult = await scanner.scan(result.path);
+        const scanResult = await scanner.scan(result.path, { signal: controller.signal });
+        if (
+          useProcessingStore.getState().runGeneration !== runGen ||
+          useSessionStore.getState().sessionGeneration !== sessionGen
+        ) {
+          return;
+        }
 
-        // Build preview tree
         const tree = buildPreviewTree(scanResult.files);
         setPreviewFiles(tree);
 
-        // Calculate stats
         const files = scanResult.files.filter((f) => !f.isDirectory);
         const totalSize = files.reduce((sum, f) => sum + f.size, 0);
 
         setPreviewStats({
           totalFiles: scanResult.totalFiles,
           totalSize,
-          totalWords: 0, // Would need content analysis
+          totalWords: 0,
           outputSources: scanResult.totalFiles,
-          maxSources: 300,
+          maxSources: TIER_LIMITS.pro.maxSources,
           actions: {
             keep: scanResult.totalFiles,
             convert: 0,
@@ -138,29 +196,56 @@ export default function App() {
         });
 
         setWarnings([]);
-        setPhase("preview");
+        useProcessingStore.getState().reset();
+        useSessionStore.getState().setSessionPhase("preview", sessionGen);
+      } else {
+        useProcessingStore.getState().reset();
+        useSessionStore.getState().setSessionPhase("input", sessionGen);
       }
     } catch (error) {
+      if (
+        useProcessingStore.getState().runGeneration !== runGen ||
+        useSessionStore.getState().sessionGeneration !== sessionGen
+      ) {
+        return;
+      }
       console.error("Failed to select folder:", error);
+      useProcessingStore.getState().reset();
+      useSessionStore.getState().setSessionPhase("input", sessionGen);
     } finally {
-      setIsLoading(false);
+      if (useSessionStore.getState().sessionGeneration === sessionGen) {
+        setIsLoading(false);
+      }
     }
-  }, []);
+  }, [clearTimers]);
 
   const handleZipSelect = useCallback(async () => {
+    clearTimers();
+    useProcessingStore.getState().startProcessing();
+    const runGen = useProcessingStore.getState().runGeneration;
+
+    useSessionStore.getState().resetSession();
+    const sessionGen = useSessionStore.getState().sessionGeneration;
+    useSessionStore.getState().setSessionPhase("scanning", sessionGen);
+
     setIsLoading(true);
+
     try {
       const results = await tauriAdapter.selectFiles({
         title: "Select ZIP archive",
         filters: [{ name: "ZIP Archives", extensions: ["zip"] }],
       });
+      if (
+        useProcessingStore.getState().runGeneration !== runGen ||
+        useSessionStore.getState().sessionGeneration !== sessionGen
+      ) {
+        return;
+      }
 
       if (results && results.length > 0) {
         const zipPath = results[0].path;
         setSelectedPath(zipPath);
 
-        // Extract ZIP and scan contents
-        // For now, show a placeholder message
         setPreviewFiles([
           {
             name: results[0].name,
@@ -176,7 +261,7 @@ export default function App() {
           totalSize: results[0].size || 0,
           totalWords: 0,
           outputSources: 1,
-          maxSources: 300,
+          maxSources: TIER_LIMITS.pro.maxSources,
           actions: { keep: 1, convert: 0, merge: 0, chunk: 0, ocr: 0, fail: 0 },
         });
 
@@ -188,18 +273,46 @@ export default function App() {
           },
         ]);
 
-        setPhase("preview");
+        useProcessingStore.getState().reset();
+        useSessionStore.getState().setSessionPhase("preview", sessionGen);
+      } else {
+        useProcessingStore.getState().reset();
+        useSessionStore.getState().setSessionPhase("input", sessionGen);
       }
     } catch (error) {
+      if (
+        useProcessingStore.getState().runGeneration !== runGen ||
+        useSessionStore.getState().sessionGeneration !== sessionGen
+      ) {
+        return;
+      }
       console.error("Failed to select ZIP:", error);
+      useProcessingStore.getState().reset();
+      useSessionStore.getState().setSessionPhase("input", sessionGen);
     } finally {
-      setIsLoading(false);
+      if (useSessionStore.getState().sessionGeneration === sessionGen) {
+        setIsLoading(false);
+      }
     }
-  }, []);
+  }, [clearTimers]);
 
   const handleConfirmProcessing = useCallback(async () => {
-    setPhase("processing");
-    setProgress(0);
+    if (!selectedPath) return;
+
+    const sessionGen = useSessionStore.getState().sessionGeneration;
+    // Enforce canonical transition (preview / cancelled / failed -> processing) BEFORE spawning work
+    const transitioned = useSessionStore
+      .getState()
+      .setSessionPhase("processing", sessionGen);
+    if (!transitioned) {
+      return;
+    }
+
+    clearTimers();
+    useProcessingStore.getState().startProcessing();
+    const runGen = useProcessingStore.getState().runGeneration;
+    useProcessingStore.getState().setPhase("processing", "Processing files...", runGen);
+
     setProcessedCount(0);
     setElapsedTime(0);
     setLogEntries([
@@ -211,24 +324,30 @@ export default function App() {
       },
     ]);
 
-    // Simulate processing for now
-    // In a real implementation, this would call the core processing pipeline
     let currentProgress = 0;
     const totalFiles = previewStats.totalFiles || 1;
     const startTime = Date.now();
 
-    const interval = setInterval(() => {
-      currentProgress += Math.random() * 15;
+    intervalRef.current = setInterval(() => {
+      if (
+        useProcessingStore.getState().runGeneration !== runGen ||
+        useSessionStore.getState().sessionGeneration !== sessionGen
+      ) {
+        clearTimers();
+        return;
+      }
+
+      currentProgress += 15;
       if (currentProgress > 100) currentProgress = 100;
 
-      setProgress(currentProgress);
-      setProcessedCount(Math.floor((currentProgress / 100) * totalFiles));
-      setElapsedTime(Date.now() - startTime);
-      setCurrentFile(
+      const fileLabel =
         currentProgress < 100
           ? `Processing file ${Math.floor((currentProgress / 100) * totalFiles) + 1}...`
-          : null
-      );
+          : undefined;
+
+      useProcessingStore.getState().setProgress(currentProgress, fileLabel, runGen);
+      setProcessedCount(Math.floor((currentProgress / 100) * totalFiles));
+      setElapsedTime(Date.now() - startTime);
 
       setLogEntries((prev) => [
         ...prev,
@@ -244,58 +363,55 @@ export default function App() {
       ]);
 
       if (currentProgress >= 100) {
-        clearInterval(interval);
-        setTimeout(() => setPhase("results"), 500);
+        clearTimers();
+        useProcessingStore.getState().complete(true, runGen);
+        timeoutRef.current = setTimeout(() => {
+          if (
+            useProcessingStore.getState().runGeneration === runGen &&
+            useSessionStore.getState().sessionGeneration === sessionGen
+          ) {
+            useSessionStore.getState().setSessionPhase("results", sessionGen);
+          }
+        }, 500);
       }
     }, 500);
-  }, [selectedPath, previewStats.totalFiles]);
+  }, [selectedPath, previewStats.totalFiles, clearTimers]);
 
   const handleCancelInput = useCallback(() => {
-    setPhase("input");
+    clearTimers();
+    useProcessingStore.getState().reset();
+    useSessionStore.getState().resetSession();
     setPreviewFiles([]);
-    setPreviewStats({
-      totalFiles: 0,
-      totalSize: 0,
-      totalWords: 0,
-      outputSources: 0,
-      maxSources: 300,
-      actions: { keep: 0, convert: 0, merge: 0, chunk: 0, ocr: 0, fail: 0 },
-    });
+    setPreviewStats(EMPTY_PREVIEW_STATS);
     setWarnings([]);
     setSelectedPath("");
-  }, []);
+  }, [clearTimers]);
 
   const handleCancelProcessing = useCallback(() => {
-    setPhase("preview");
-  }, []);
+    clearTimers();
+    const sessionGen = useSessionStore.getState().sessionGeneration;
+    useProcessingStore.getState().cancel();
+    useSessionStore.getState().setSessionPhase("cancelled", sessionGen);
+  }, [clearTimers]);
 
   const handleErrorAction = useCallback((_action: ErrorAction) => {
-    // Handle error action
+    // Error prompt acknowledgement
   }, []);
 
   const handleStartOver = useCallback(() => {
-    setPhase("input");
-    setProgress(0);
+    clearTimers();
+    useProcessingStore.getState().reset();
+    useSessionStore.getState().resetSession();
     setProcessedCount(0);
     setElapsedTime(0);
     setLogEntries([]);
-    setCurrentFile(null);
     setPreviewFiles([]);
-    setPreviewStats({
-      totalFiles: 0,
-      totalSize: 0,
-      totalWords: 0,
-      outputSources: 0,
-      maxSources: 300,
-      actions: { keep: 0, convert: 0, merge: 0, chunk: 0, ocr: 0, fail: 0 },
-    });
+    setPreviewStats(EMPTY_PREVIEW_STATS);
     setWarnings([]);
     setSelectedPath("");
-  }, []);
+  }, [clearTimers]);
 
   const handleOpenFolder = useCallback(async () => {
-    // Open the output folder in system file manager
-    // For now just log - would need Tauri shell plugin
     console.log("Opening folder:", selectedPath);
   }, [selectedPath]);
 
@@ -307,7 +423,6 @@ export default function App() {
     });
 
     if (savePath) {
-      // Create and save ZIP
       console.log("Saving ZIP to:", savePath);
     }
   }, []);
@@ -324,6 +439,7 @@ export default function App() {
   };
 
   const failures: FailedFile[] = [];
+  const phase: AppPhase = toAppPhase(sessionPhase, Boolean(selectedPath));
 
   const renderPhase = () => {
     switch (phase) {

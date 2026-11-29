@@ -3,6 +3,9 @@
 // Types
 export * from "./types/index.js";
 
+// Canonical state machines and policy tables
+export * from "./state/index.js";
+
 // Constants
 export * from "./constants/index.js";
 

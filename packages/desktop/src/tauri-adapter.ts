@@ -1,9 +1,12 @@
 /**
  * Tauri Platform Adapter
- * Desktop-specific implementation of PlatformAdapter using Tauri commands
+ * Desktop-specific implementation of PlatformAdapter using Tauri commands.
+ * Hardened with ignore/depth/abort filtering, relative path validation,
+ * and unique non-colliding temp PDF filenames.
  */
 
 import { invoke } from "@tauri-apps/api/core";
+import { tempDir, join } from "@tauri-apps/api/path";
 import { open, save } from "@tauri-apps/plugin-dialog";
 import type {
   PlatformAdapter,
@@ -23,23 +26,31 @@ import type {
   ConversionResult,
   ConversionOptions,
 } from "@flatpack/core";
-import { buildFileTree, successResult, failureResult } from "@flatpack/core";
+import {
+  buildFileTree,
+  successResult,
+  failureResult,
+  createIgnoreMatcher,
+  getMaxDepth,
+  getPathDepth,
+  shouldAbort,
+  assertSafeRelativePath,
+  assertSafeZipEntryPath,
+  hasUnsafeControlChars,
+  FlatpackError,
+  generateId,
+  CANONICAL_ZIP_SAFETY_LIMITS,
+} from "@flatpack/core";
 
-/**
- * Desktop platform capabilities
- */
 const desktopCapabilities: PlatformCapabilities = {
   hasFileSystemAccess: true,
   hasNativeDialogs: true,
-  hasOcrSupport: false, // Can be enabled with feature flag
+  hasOcrSupport: false,
   hasZipSupport: true,
   maxFileSize: 2 * 1024 * 1024 * 1024, // 2GB
   platformName: "desktop",
 };
 
-/**
- * Types matching Rust structs
- */
 interface RustScannedFile {
   path: string;
   relativePath: string;
@@ -79,25 +90,87 @@ interface RustPdfInfo {
   fileSize: number;
 }
 
+function assertSafeTargetPath(targetPath: string, label: string = "target path"): string {
+  if (!targetPath || targetPath.trim().length === 0 || hasUnsafeControlChars(targetPath)) {
+    throw new FlatpackError(
+      `Unsafe ${label}: empty or contains control characters`,
+      "PERMISSION_DENIED",
+      "error",
+      targetPath
+    );
+  }
+  const segments = targetPath.replace(/\\/g, "/").split("/");
+  if (segments.includes("..")) {
+    throw new FlatpackError(
+      `Unsafe ${label}: path traversal segment ".." is forbidden`,
+      "PERMISSION_DENIED",
+      "error",
+      targetPath
+    );
+  }
+  return targetPath;
+}
+
+async function makeTempPdfPath(prefix: string): Promise<string> {
+  const unique =
+    typeof crypto !== "undefined" && typeof crypto.randomUUID === "function"
+      ? crypto.randomUUID()
+      : generateId();
+  const osTempDir = await tempDir();
+  const safeFileName = assertSafeRelativePath(
+    `flatpack-${prefix}-${unique}.pdf`,
+    "temp PDF filename"
+  );
+  return join(osTempDir, safeFileName);
+}
+
 /**
  * Tauri Directory Scanner
  */
 class TauriDirectoryScanner implements DirectoryScanner {
-  async scan(path: string, _options?: ScanOptions): Promise<ScanResult> {
+  async scan(path: string, options?: ScanOptions): Promise<ScanResult> {
+    if (shouldAbort(options)) {
+      throw new Error("Processing aborted");
+    }
 
     const result = await invoke<RustScanResult>("scan_directory", { path });
 
-    // Convert Rust types to core types
-    const files: ScannedFile[] = result.files.map((f) => ({
-      path: f.path,
-      relativePath: f.relativePath,
-      name: f.name,
-      extension: f.extension,
-      size: f.size,
-      modifiedAt: new Date(f.modifiedAt),
-      isDirectory: f.isDirectory,
-      children: f.isDirectory ? [] : undefined,
-    }));
+    if (shouldAbort(options)) {
+      throw new Error("Processing aborted");
+    }
+
+    const ignoreMatcher = createIgnoreMatcher(options);
+    const maxDepth = getMaxDepth(options);
+
+    const files: ScannedFile[] = [];
+    let totalFiles = 0;
+    let totalDirectories = 0;
+    let ignoredCount = 0;
+
+    for (const f of result.files) {
+      if (shouldAbort(options)) {
+        throw new Error("Processing aborted");
+      }
+
+      if (ignoreMatcher.matches(f.relativePath) || getPathDepth(f.relativePath) >= maxDepth) {
+        ignoredCount++;
+        continue;
+      }
+
+      if (f.isDirectory) totalDirectories++;
+      else totalFiles++;
+
+      files.push({
+        path: f.path,
+        relativePath: f.relativePath,
+        name: f.name,
+        extension: f.extension,
+        size: f.size,
+        modifiedAt: new Date(f.modifiedAt),
+        isDirectory: f.isDirectory,
+        children: f.isDirectory ? [] : undefined,
+      });
+    }
 
     const tree = buildFileTree(files, result.root);
 
@@ -105,9 +178,9 @@ class TauriDirectoryScanner implements DirectoryScanner {
       root: result.root,
       files,
       tree,
-      totalFiles: result.totalFiles,
-      totalDirectories: result.totalDirectories,
-      ignoredCount: 0,
+      totalFiles,
+      totalDirectories,
+      ignoredCount,
       duration: result.duration,
     };
   }
@@ -138,24 +211,47 @@ class TauriOutputWriter implements OutputWriter {
   async writeAll(
     files: OutputFile[],
     config: OutputConfig,
-    onProgress?: OutputProgress
+    onProgress?: OutputProgress,
+    signal?: AbortSignal
   ): Promise<void> {
+    const safeOutputRoot = assertSafeTargetPath(config.outputPath, "output directory");
     const total = files.length;
+    const writtenPaths: string[] = [];
 
-    for (let i = 0; i < files.length; i++) {
-      const file = files[i];
-      const outputPath = `${config.outputPath}/${file.path}`;
-      await this.writeFile(file.path, file.content, outputPath);
-      onProgress?.(i + 1, total, file.path);
+    try {
+      for (let i = 0; i < files.length; i++) {
+        if (signal?.aborted) {
+          throw new Error("Processing aborted");
+        }
+        const file = files[i]!;
+        const safeRelPath = assertSafeRelativePath(file.path, "output path");
+        const outputPath = `${safeOutputRoot}/${safeRelPath}`;
+        await this.writeFile(safeRelPath, file.content, outputPath);
+        writtenPaths.push(outputPath);
+        onProgress?.(i + 1, total, safeRelPath);
+      }
+      if (signal?.aborted) {
+        throw new Error("Processing aborted");
+      }
+    } catch (error) {
+      // Roll back partially written files on cancellation or write failure
+      for (const writtenPath of writtenPaths.reverse()) {
+        await invoke("delete_path", { path: writtenPath }).catch(() => {});
+      }
+      throw error;
     }
   }
 
-  async writeFile(_path: string, content: string | Uint8Array, outputPath: string): Promise<void> {
+  async writeFile(path: string, content: string | Uint8Array, outputPath: string): Promise<void> {
+    if (path && path !== outputPath) {
+      assertSafeRelativePath(path, "output path");
+    }
+    const safeDestination = assertSafeTargetPath(outputPath, "output file path");
     const bytes =
       typeof content === "string" ? new TextEncoder().encode(content) : content;
 
     await invoke("write_file", {
-      path: outputPath,
+      path: safeDestination,
       content: Array.from(bytes),
     });
   }
@@ -173,11 +269,18 @@ class TauriOutputWriter implements OutputWriter {
   }
 
   async createZip(files: OutputFile[], outputPath: string): Promise<Uint8Array> {
+    if (files.length > CANONICAL_ZIP_SAFETY_LIMITS.maxEntries) {
+      throw new Error(
+        `Output ZIP entry count (${files.length}) exceeds limit (${CANONICAL_ZIP_SAFETY_LIMITS.maxEntries})`
+      );
+    }
+
     const zipFiles = files.map((f) => ({
-      path: f.path,
-      content: typeof f.content === "string"
-        ? Array.from(new TextEncoder().encode(f.content))
-        : Array.from(f.content),
+      path: assertSafeZipEntryPath(f.path),
+      content:
+        typeof f.content === "string"
+          ? Array.from(new TextEncoder().encode(f.content))
+          : Array.from(f.content),
     }));
 
     await invoke("create_zip", {
@@ -185,7 +288,6 @@ class TauriOutputWriter implements OutputWriter {
       files: zipFiles,
     });
 
-    // Read the created ZIP file
     const bytes = await invoke<number[]>("read_file", { path: outputPath });
     return new Uint8Array(bytes);
   }
@@ -195,12 +297,8 @@ class TauriOutputWriter implements OutputWriter {
  * Tauri PDF Converter
  */
 class TauriPdfConverter implements PdfConverter {
-  /**
-   * Analyze PDF without full conversion
-   */
   async analyze(content: Uint8Array): Promise<PdfAnalysis> {
-    // Write content to temp file and analyze
-    const tempPath = `/tmp/flatpack-analyze-${Date.now()}.pdf`;
+    const tempPath = await makeTempPdfPath("analyze");
     await invoke("write_file", {
       path: tempPath,
       content: Array.from(content),
@@ -211,7 +309,7 @@ class TauriPdfConverter implements PdfConverter {
       return {
         pageCount: info.pageCount,
         hasText: info.hasText,
-        textRatio: info.hasText ? 0.5 : 0, // Estimated
+        textRatio: info.hasText ? 0.5 : 0,
         isScanned: !info.hasText,
         isProtected: false,
         requiresPassword: false,
@@ -219,17 +317,12 @@ class TauriPdfConverter implements PdfConverter {
         author: info.author ?? undefined,
       };
     } finally {
-      // Clean up temp file
       await invoke("delete_path", { path: tempPath }).catch(() => {});
     }
   }
 
-  /**
-   * Extract text from PDF
-   */
   async extractText(content: Uint8Array, _options?: ConversionOptions): Promise<ConversionResult> {
-    // Write content to temp file and convert
-    const tempPath = `/tmp/flatpack-convert-${Date.now()}.pdf`;
+    const tempPath = await makeTempPdfPath("convert");
     await invoke("write_file", {
       path: tempPath,
       content: Array.from(content),
@@ -254,16 +347,11 @@ class TauriPdfConverter implements PdfConverter {
         `Failed to extract PDF text: ${error instanceof Error ? error.message : "Unknown error"}`
       );
     } finally {
-      // Clean up temp file
       await invoke("delete_path", { path: tempPath }).catch(() => {});
     }
   }
 
-  /**
-   * Check if OCR is available
-   */
   hasOcrSupport(): boolean {
-    // OCR support requires the optional "ocr" Rust feature
     return false;
   }
 }
@@ -384,7 +472,4 @@ export class TauriAdapter implements PlatformAdapter {
   }
 }
 
-/**
- * Create and export singleton instance
- */
 export const tauriAdapter = new TauriAdapter();

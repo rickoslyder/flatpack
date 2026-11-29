@@ -1,11 +1,11 @@
 /**
  * File bundler
- * Merges multiple files into single bundles
+ * Merges multiple files into single bundles deterministically
  */
 
 import type { AnalyzedFile } from "../types/index.js";
 import { PROCESSING_LIMITS } from "../constants/index.js";
-import { countWords, getDirectory } from "../utils/index.js";
+import { countWords, getDirectory, sanitizePathPart, sanitizeOutputFilename } from "../utils/index.js";
 import { generateBundleSectionHeader } from "./metadata-injector.js";
 
 /**
@@ -71,8 +71,10 @@ export function generateBundleContent(bundle: BundleDefinition): BundleResult {
   const parts: string[] = [];
   const total = bundle.files.length;
 
-  // Sort files by order
-  const sortedFiles = [...bundle.files].sort((a, b) => a.order - b.order);
+  // Sort files deterministically by order then relative path
+  const sortedFiles = [...bundle.files].sort(
+    (a, b) => a.order - b.order || a.file.relativePath.localeCompare(b.file.relativePath)
+  );
 
   // Add bundle header
   parts.push(`# Bundle: ${bundle.folderPath || "Root"}\n`);
@@ -110,19 +112,28 @@ export function createBundles(
   getContent: (file: AnalyzedFile) => string,
   options?: BundlingOptions
 ): BundleDefinition[] {
-  const maxWords = options?.maxWords || PROCESSING_LIMITS.CHUNK_THRESHOLD;
-  const maxFiles = options?.maxFiles || PROCESSING_LIMITS.MAX_FILES_PER_BUNDLE;
+  const maxWords =
+    options?.maxWords !== undefined && Number.isFinite(options.maxWords) && options.maxWords > 0
+      ? Math.floor(options.maxWords)
+      : PROCESSING_LIMITS.CHUNK_THRESHOLD;
+  const maxFiles =
+    options?.maxFiles !== undefined && Number.isFinite(options.maxFiles) && options.maxFiles > 0
+      ? Math.floor(options.maxFiles)
+      : PROCESSING_LIMITS.MAX_FILES_PER_BUNDLE;
 
-  // Group files by directory
+  // Group files by directory and process in deterministic sorted directory order
   const byDirectory = groupByDirectory(files);
+  const sortedDirs = Array.from(byDirectory.keys()).sort((a, b) => a.localeCompare(b));
 
   const bundles: BundleDefinition[] = [];
 
-  for (const [dirPath, dirFiles] of byDirectory) {
-    // Sort by name for consistent ordering
-    dirFiles.sort((a, b) => a.name.localeCompare(b.name));
+  for (const dirPath of sortedDirs) {
+    const dirFiles = byDirectory.get(dirPath)!;
+    // Sort deterministically by relative path then name
+    dirFiles.sort(
+      (a, b) => a.name.localeCompare(b.name) || a.relativePath.localeCompare(b.relativePath)
+    );
 
-    // Check if we need multiple bundles for this directory
     let currentBundle: BundleFile[] = [];
     let currentWordCount = 0;
     let bundleIndex = 0;
@@ -132,16 +143,13 @@ export function createBundles(
       const content = getContent(file);
       const fileWords = countWords(content);
 
-      // Check if adding this file would exceed limits
-      if (currentBundle.length >= maxFiles ||
-          (currentWordCount + fileWords > maxWords && currentBundle.length > 0)) {
-        // Save current bundle and start new one
-        bundles.push(createBundleDefinition(
-          dirPath,
-          currentBundle,
-          currentWordCount,
-          bundleIndex
-        ));
+      if (
+        currentBundle.length >= maxFiles ||
+        (currentWordCount + fileWords > maxWords && currentBundle.length > 0)
+      ) {
+        bundles.push(
+          createBundleDefinition(dirPath, currentBundle, currentWordCount, bundleIndex)
+        );
         bundleIndex++;
         currentBundle = [];
         currentWordCount = 0;
@@ -155,14 +163,15 @@ export function createBundles(
       currentWordCount += fileWords;
     }
 
-    // Save final bundle
     if (currentBundle.length > 0) {
-      bundles.push(createBundleDefinition(
-        dirPath,
-        currentBundle,
-        currentWordCount,
-        bundleIndex > 0 ? bundleIndex : undefined
-      ));
+      bundles.push(
+        createBundleDefinition(
+          dirPath,
+          currentBundle,
+          currentWordCount,
+          bundleIndex > 0 ? bundleIndex : undefined
+        )
+      );
     }
   }
 
@@ -200,25 +209,28 @@ function createBundleDefinition(
   totalWordCount: number,
   index?: number
 ): BundleDefinition {
-  const pathParts = folderPath.split("/").filter(Boolean);
+  const pathParts = folderPath
+    .split("/")
+    .filter((segment) => segment.length > 0 && segment !== "." && segment !== "..")
+    .map((segment) => sanitizePathPart(segment, "_"))
+    .filter(Boolean);
   const depth = pathParts.length;
 
-  // Generate bundle name
-  let outputName: string;
-  if (folderPath) {
+  let rawOutputName: string;
+  if (pathParts.length > 0) {
     const folderName = pathParts.join("_");
-    outputName = index !== undefined
-      ? `${folderName}_bundle_${index + 1}.md`
-      : `${folderName}_bundle.md`;
+    rawOutputName =
+      index !== undefined
+        ? `${folderName}_bundle_${index + 1}.md`
+        : `${folderName}_bundle.md`;
   } else {
-    outputName = index !== undefined
-      ? `root_bundle_${index + 1}.md`
-      : "root_bundle.md";
+    rawOutputName =
+      index !== undefined ? `root_bundle_${index + 1}.md` : "root_bundle.md";
   }
 
   return {
     id: `bundle-${folderPath || "root"}-${index ?? 0}`,
-    outputName,
+    outputName: sanitizeOutputFilename(rawOutputName, "_"),
     folderPath,
     files,
     totalWordCount,
@@ -246,18 +258,22 @@ export function calculateBundlingStrategy(
   targetSourceCount: number,
   options?: BundlingOptions
 ): BundlingStrategy {
-  const targetWords = options?.targetWords || PROCESSING_LIMITS.TARGET_BUNDLE_SIZE;
+  const targetWords =
+    options?.targetWords !== undefined &&
+    Number.isFinite(options.targetWords) &&
+    options.targetWords > 0
+      ? Math.floor(options.targetWords)
+      : PROCESSING_LIMITS.TARGET_BUNDLE_SIZE;
 
-  // Sort files by depth (deepest first for merging)
   const sortedFiles = [...files]
     .filter((f) => !f.isDirectory)
     .sort((a, b) => {
       const depthA = a.relativePath.split("/").length;
       const depthB = b.relativePath.split("/").length;
-      return depthB - depthA;
+      if (depthB !== depthA) return depthB - depthA;
+      return a.relativePath.localeCompare(b.relativePath);
     });
 
-  // If we're under the target, no bundling needed
   if (sortedFiles.length <= targetSourceCount) {
     return {
       individual: sortedFiles,
@@ -266,26 +282,21 @@ export function calculateBundlingStrategy(
     };
   }
 
-  // Need to bundle - prioritize merging deepest folders first
   const individual: AnalyzedFile[] = [];
   const bundled: AnalyzedFile[] = [];
 
-  // Keep important files individual (small word count or root level)
   for (const file of sortedFiles) {
     const depth = file.relativePath.split("/").length - 1;
 
     if (depth === 0 && file.wordCount < targetWords) {
-      // Root level files stay individual
       individual.push(file);
     } else if (file.wordCount > targetWords * 2) {
-      // Very large files stay individual (might be chunked)
       individual.push(file);
     } else {
       bundled.push(file);
     }
   }
 
-  // Estimate how many bundles we'd create
   const bundleGroups = groupByDirectory(bundled);
   const estimatedBundles = bundleGroups.size;
 

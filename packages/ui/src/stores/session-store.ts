@@ -1,10 +1,19 @@
 /**
  * Session store
- * Manages current session and processing history
+ * Manages current session and processing history with canonical SessionPhase
+ * transition enforcement and monotonic sessionGeneration guards.
  */
 
 import { create } from "zustand";
-import type { ProcessingPlan, ProcessingResults, AnalyzedFile } from "@flatpack/core";
+import {
+  canTransitionSessionPhase,
+  isSessionPhaseActive,
+  isSessionPhaseTerminal,
+  type ProcessingPlan,
+  type ProcessingResults,
+  type AnalyzedFile,
+  type SessionPhase,
+} from "@flatpack/core";
 
 /**
  * Input source type
@@ -45,6 +54,10 @@ export interface HistoryEntry {
  * Session state
  */
 export interface SessionState {
+  /** Canonical session lifecycle phase */
+  phase: SessionPhase;
+  /** Monotonic session generation (incremented on new input or reset) */
+  sessionGeneration: number;
   /** Current input source */
   input: InputSource | null;
   /** Output path */
@@ -58,35 +71,40 @@ export interface SessionState {
   /** Session history */
   history: HistoryEntry[];
 
-  /** Set input source */
+  /** Transition canonical session phase with optional generation check */
+  setSessionPhase: (phase: SessionPhase, expectedGeneration?: number) => boolean;
+  /** Set input source (starts a fresh session generation) */
   setInput: (input: InputSource | null) => void;
   /** Set output path */
   setOutputPath: (path: string | null) => void;
-  /** Set analyzed files */
-  setAnalyzedFiles: (files: AnalyzedFile[]) => void;
-  /** Set processing plan */
-  setPlan: (plan: ProcessingPlan | null) => void;
-  /** Set processing results */
-  setResults: (results: ProcessingResults | null) => void;
+  /** Set analyzed files (drops stale generation updates) */
+  setAnalyzedFiles: (files: AnalyzedFile[], expectedGeneration?: number) => void;
+  /** Set processing plan (drops stale generation updates) */
+  setPlan: (plan: ProcessingPlan | null, expectedGeneration?: number) => void;
+  /** Set processing results (drops stale generation updates) */
+  setResults: (results: ProcessingResults | null, expectedGeneration?: number) => void;
   /** Add to history */
   addToHistory: (entry: HistoryEntry) => void;
   /** Clear history */
   clearHistory: () => void;
-  /** Reset session (keep history) */
+  /** Reset session (keep history, increment generation) */
   resetSession: () => void;
-  /** Full reset */
+  /** Full reset (clears history, increments generation) */
   reset: () => void;
 }
 
-/**
- * Maximum history entries to keep
- */
 const MAX_HISTORY = 50;
+
+function isStaleSession(current: number, expected?: number): boolean {
+  return expected !== undefined && expected !== current;
+}
 
 /**
  * Session store
  */
-export const useSessionStore = create<SessionState>((set) => ({
+export const useSessionStore = create<SessionState>((set, get) => ({
+  phase: "input",
+  sessionGeneration: 0,
   input: null,
   outputPath: null,
   analyzedFiles: [],
@@ -94,21 +112,56 @@ export const useSessionStore = create<SessionState>((set) => ({
   results: null,
   history: [],
 
+  setSessionPhase: (nextPhase, expectedGeneration) => {
+    const state = get();
+    if (isStaleSession(state.sessionGeneration, expectedGeneration)) {
+      return false;
+    }
+    if (nextPhase === state.phase) {
+      return !isSessionPhaseTerminal(state.phase);
+    }
+    if (!canTransitionSessionPhase(state.phase, nextPhase)) {
+      return false;
+    }
+    set({ phase: nextPhase });
+    return true;
+  },
+
   setInput: (input) =>
-    set({
+    set((state) => ({
+      phase: "input",
+      sessionGeneration: state.sessionGeneration + 1,
       input,
       analyzedFiles: [],
       plan: null,
       results: null,
-    }),
+    })),
 
   setOutputPath: (outputPath) => set({ outputPath }),
 
-  setAnalyzedFiles: (analyzedFiles) => set({ analyzedFiles }),
+  setAnalyzedFiles: (analyzedFiles, expectedGeneration) =>
+    set((state) => {
+      if (isStaleSession(state.sessionGeneration, expectedGeneration)) {
+        return state;
+      }
+      return { analyzedFiles };
+    }),
 
-  setPlan: (plan) => set({ plan }),
+  setPlan: (plan, expectedGeneration) =>
+    set((state) => {
+      if (isStaleSession(state.sessionGeneration, expectedGeneration)) {
+        return state;
+      }
+      return { plan };
+    }),
 
-  setResults: (results) => set({ results }),
+  setResults: (results, expectedGeneration) =>
+    set((state) => {
+      if (isStaleSession(state.sessionGeneration, expectedGeneration)) {
+        return state;
+      }
+      return { results };
+    }),
 
   addToHistory: (entry) =>
     set((state) => ({
@@ -118,51 +171,38 @@ export const useSessionStore = create<SessionState>((set) => ({
   clearHistory: () => set({ history: [] }),
 
   resetSession: () =>
-    set({
+    set((state) => ({
+      phase: "input",
+      sessionGeneration: state.sessionGeneration + 1,
       input: null,
       outputPath: null,
       analyzedFiles: [],
       plan: null,
       results: null,
-    }),
+    })),
 
   reset: () =>
-    set({
+    set((state) => ({
+      phase: "input",
+      sessionGeneration: state.sessionGeneration + 1,
       input: null,
       outputPath: null,
       analyzedFiles: [],
       plan: null,
       results: null,
       history: [],
-    }),
+    })),
 }));
 
-/**
- * Selector for input
- */
+export const useSessionPhase = () => useSessionStore((state) => state.phase);
+export const useSessionGeneration = () => useSessionStore((state) => state.sessionGeneration);
+export const useIsSessionActive = () =>
+  useSessionStore((state) => isSessionPhaseActive(state.phase));
+export const useIsSessionTerminal = () =>
+  useSessionStore((state) => isSessionPhaseTerminal(state.phase));
 export const useInput = () => useSessionStore((state) => state.input);
-
-/**
- * Selector for plan
- */
 export const usePlan = () => useSessionStore((state) => state.plan);
-
-/**
- * Selector for results
- */
 export const useResults = () => useSessionStore((state) => state.results);
-
-/**
- * Selector for history
- */
 export const useHistory = () => useSessionStore((state) => state.history);
-
-/**
- * Check if session has input
- */
 export const useHasInput = () => useSessionStore((state) => state.input !== null);
-
-/**
- * Check if session has plan
- */
 export const useHasPlan = () => useSessionStore((state) => state.plan !== null);
