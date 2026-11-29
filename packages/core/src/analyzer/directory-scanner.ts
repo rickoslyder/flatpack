@@ -4,7 +4,7 @@
  */
 
 import type { ScannedFile } from "../types/index.js";
-import { GlobMatcher } from "../utils/index.js";
+import { GlobMatcher, normalizePath } from "../utils/index.js";
 import { DEFAULT_IGNORE_PATTERNS, PROCESSING_LIMITS } from "../constants/index.js";
 
 /**
@@ -90,10 +90,14 @@ export function createIgnoreMatcher(options?: ScanOptions): GlobMatcher {
 }
 
 /**
- * Get effective max depth
+ * Get effective max depth (strictly bounded in [1, MAX_DIRECTORY_DEPTH]).
  */
 export function getMaxDepth(options?: ScanOptions): number {
-  return options?.maxDepth ?? PROCESSING_LIMITS.MAX_DIRECTORY_DEPTH;
+  const requested = options?.maxDepth;
+  if (requested === undefined || !Number.isFinite(requested)) {
+    return PROCESSING_LIMITS.MAX_DIRECTORY_DEPTH;
+  }
+  return Math.max(1, Math.min(Math.floor(requested), PROCESSING_LIMITS.MAX_DIRECTORY_DEPTH));
 }
 
 /**
@@ -104,7 +108,8 @@ export function shouldAbort(options?: ScanOptions): boolean {
 }
 
 /**
- * Convert a flat file list to a tree structure
+ * Convert a flat file list to a deterministic tree structure.
+ * Drops unsafe "." / ".." path segments to prevent tree traversal corruption.
  */
 export function buildFileTree(files: ScannedFile[], rootPath: string): ScannedFile {
   const root: ScannedFile = {
@@ -121,13 +126,22 @@ export function buildFileTree(files: ScannedFile[], rootPath: string): ScannedFi
   const pathMap = new Map<string, ScannedFile>();
   pathMap.set("", root);
 
-  // Sort files by path depth to ensure parents are created first
-  const sortedFiles = [...files].sort(
-    (a, b) => a.relativePath.split("/").length - b.relativePath.split("/").length
-  );
+  // Deterministic sort: depth ascending, then lexicographical path
+  const sortedFiles = [...files].sort((a, b) => {
+    const aNorm = normalizePath(a.relativePath);
+    const bNorm = normalizePath(b.relativePath);
+    const depthDiff = aNorm.split("/").length - bNorm.split("/").length;
+    if (depthDiff !== 0) return depthDiff;
+    return aNorm.localeCompare(bNorm);
+  });
 
   for (const file of sortedFiles) {
-    const parts = file.relativePath.split("/").filter(Boolean);
+    const parts = normalizePath(file.relativePath)
+      .split("/")
+      .filter((segment) => segment.length > 0 && segment !== "." && segment !== "..");
+
+    if (parts.length === 0) continue;
+
     let currentPath = "";
     let parent = root;
 
@@ -155,10 +169,14 @@ export function buildFileTree(files: ScannedFile[], rootPath: string): ScannedFi
       parent = dir;
     }
 
-    // Add the file to its parent
+    const canonicalRel = parts.join("/");
+    if (file.isDirectory && pathMap.has(canonicalRel)) {
+      continue;
+    }
+
     parent.children = parent.children || [];
     parent.children.push(file);
-    pathMap.set(file.relativePath, file);
+    pathMap.set(canonicalRel, file);
   }
 
   return root;

@@ -1,13 +1,14 @@
 /**
  * File classification system
- * Categorizes files into processing tiers
+ * Categorizes files into processing tiers using canonical prototype-safe policy tables.
  */
 
 import type { FileTier } from "../types/index.js";
 import {
-  EXTENSION_TIER_MAP,
-  BINARY_EXTENSIONS,
-} from "../constants/index.js";
+  FILE_EXTENSION_POLICY_ENTRIES,
+  lookupExtensionPolicy,
+  isBinaryUnsupportedExtension,
+} from "../state/index.js";
 import { getExtension } from "../utils/index.js";
 
 /**
@@ -27,7 +28,8 @@ export interface ClassificationResult {
 }
 
 /**
- * Classify a file by its extension and properties
+ * Classify a file by its extension and properties.
+ * Uses canonical Map/Set lookups (immune to Object.prototype keys like __proto__/constructor).
  */
 export function classifyFile(
   path: string,
@@ -37,7 +39,7 @@ export function classifyFile(
   const ext = getExtension(path).toLowerCase();
 
   // Check for binary/unsupported extensions first
-  if (BINARY_EXTENSIONS.has(ext)) {
+  if (ext && isBinaryUnsupportedExtension(ext)) {
     return {
       tier: "unsupported",
       requiresOcr: false,
@@ -46,39 +48,19 @@ export function classifyFile(
     };
   }
 
-  // Check extension tier map
-  const tier = EXTENSION_TIER_MAP[ext];
-
-  if (tier === "passthrough") {
+  // Prototype-safe canonical policy lookup
+  const policy = ext ? lookupExtensionPolicy(ext) : undefined;
+  if (policy) {
     return {
-      tier: "passthrough",
-      requiresOcr: false,
+      tier: policy.tier,
+      requiresOcr: policy.tier === "ocr",
       canProcess: true,
-      converter: "text",
+      converter: policy.converter,
     };
   }
 
-  if (tier === "conversion") {
-    return {
-      tier: "conversion",
-      requiresOcr: false,
-      canProcess: true,
-      converter: getConverterForExtension(ext),
-    };
-  }
-
-  if (tier === "ocr") {
-    return {
-      tier: "ocr",
-      requiresOcr: true,
-      canProcess: true,
-      converter: "ocr",
-    };
-  }
-
-  // No extension or unknown extension
+  // No extension
   if (!ext) {
-    // Try to detect from content or mime type
     if (mimeType?.startsWith("text/")) {
       return {
         tier: "passthrough",
@@ -97,8 +79,7 @@ export function classifyFile(
   }
 
   // Unknown extension - try to treat as text if small enough
-  if (size !== undefined && size < 1024 * 1024) {
-    // Under 1MB, try as text
+  if (size !== undefined && size >= 0 && size < 1024 * 1024) {
     return {
       tier: "passthrough",
       requiresOcr: false,
@@ -117,41 +98,14 @@ export function classifyFile(
 }
 
 /**
- * Get the appropriate converter for a file extension
- */
-function getConverterForExtension(ext: string): string {
-  switch (ext) {
-    case "pdf":
-      return "pdf";
-    case "docx":
-    case "doc":
-      return "docx";
-    case "xlsx":
-    case "xls":
-      return "xlsx";
-    case "pptx":
-    case "ppt":
-      return "pptx";
-    case "html":
-    case "htm":
-      return "html";
-    case "rtf":
-      return "rtf";
-    case "epub":
-      return "epub";
-    default:
-      return "text";
-  }
-}
-
-/**
- * Check if a file extension is supported
+ * Check if a file extension is supported (prototype-safe).
  */
 export function isExtensionSupported(ext: string): boolean {
   const normalized = ext.toLowerCase().replace(/^\./, "");
+  if (!normalized) return false;
   return (
-    EXTENSION_TIER_MAP[normalized] !== undefined &&
-    !BINARY_EXTENSIONS.has(normalized)
+    lookupExtensionPolicy(normalized) !== undefined &&
+    !isBinaryUnsupportedExtension(normalized)
   );
 }
 
@@ -159,14 +113,17 @@ export function isExtensionSupported(ext: string): boolean {
  * Get all supported extensions
  */
 export function getSupportedExtensions(): string[] {
-  return Object.keys(EXTENSION_TIER_MAP);
+  return FILE_EXTENSION_POLICY_ENTRIES.map((entry) => entry.extension);
 }
 
 /**
  * Get extensions by tier
  */
 export function getExtensionsByTier(tier: FileTier): string[] {
-  return Object.entries(EXTENSION_TIER_MAP)
-    .filter(([_, t]) => t === tier)
-    .map(([ext]) => ext);
+  if (tier === "unsupported") {
+    return [];
+  }
+  return FILE_EXTENSION_POLICY_ENTRIES.filter((entry) => entry.tier === tier).map(
+    (entry) => entry.extension
+  );
 }

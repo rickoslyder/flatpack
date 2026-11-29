@@ -1,6 +1,8 @@
 /**
  * Tauri Platform Adapter
- * Desktop-specific implementation of PlatformAdapter using Tauri commands
+ * Desktop-specific implementation of PlatformAdapter using Tauri commands.
+ * Hardened with ignore/depth/abort filtering, relative path validation,
+ * and unique non-colliding temp PDF filenames.
  */
 
 import { invoke } from "@tauri-apps/api/core";
@@ -23,23 +25,29 @@ import type {
   ConversionResult,
   ConversionOptions,
 } from "@flatpack/core";
-import { buildFileTree, successResult, failureResult } from "@flatpack/core";
+import {
+  buildFileTree,
+  successResult,
+  failureResult,
+  createIgnoreMatcher,
+  getMaxDepth,
+  getPathDepth,
+  shouldAbort,
+  assertSafeRelativePath,
+  assertSafeZipEntryPath,
+  generateId,
+  CANONICAL_ZIP_SAFETY_LIMITS,
+} from "@flatpack/core";
 
-/**
- * Desktop platform capabilities
- */
 const desktopCapabilities: PlatformCapabilities = {
   hasFileSystemAccess: true,
   hasNativeDialogs: true,
-  hasOcrSupport: false, // Can be enabled with feature flag
+  hasOcrSupport: false,
   hasZipSupport: true,
   maxFileSize: 2 * 1024 * 1024 * 1024, // 2GB
   platformName: "desktop",
 };
 
-/**
- * Types matching Rust structs
- */
 interface RustScannedFile {
   path: string;
   relativePath: string;
@@ -79,25 +87,61 @@ interface RustPdfInfo {
   fileSize: number;
 }
 
+function makeTempPdfPath(prefix: string): string {
+  const unique =
+    typeof crypto !== "undefined" && typeof crypto.randomUUID === "function"
+      ? crypto.randomUUID()
+      : generateId();
+  return `/tmp/flatpack-${prefix}-${unique}.pdf`;
+}
+
 /**
  * Tauri Directory Scanner
  */
 class TauriDirectoryScanner implements DirectoryScanner {
-  async scan(path: string, _options?: ScanOptions): Promise<ScanResult> {
+  async scan(path: string, options?: ScanOptions): Promise<ScanResult> {
+    if (shouldAbort(options)) {
+      throw new Error("Processing aborted");
+    }
 
     const result = await invoke<RustScanResult>("scan_directory", { path });
 
-    // Convert Rust types to core types
-    const files: ScannedFile[] = result.files.map((f) => ({
-      path: f.path,
-      relativePath: f.relativePath,
-      name: f.name,
-      extension: f.extension,
-      size: f.size,
-      modifiedAt: new Date(f.modifiedAt),
-      isDirectory: f.isDirectory,
-      children: f.isDirectory ? [] : undefined,
-    }));
+    if (shouldAbort(options)) {
+      throw new Error("Processing aborted");
+    }
+
+    const ignoreMatcher = createIgnoreMatcher(options);
+    const maxDepth = getMaxDepth(options);
+
+    const files: ScannedFile[] = [];
+    let totalFiles = 0;
+    let totalDirectories = 0;
+    let ignoredCount = 0;
+
+    for (const f of result.files) {
+      if (shouldAbort(options)) {
+        throw new Error("Processing aborted");
+      }
+
+      if (ignoreMatcher.matches(f.relativePath) || getPathDepth(f.relativePath) >= maxDepth) {
+        ignoredCount++;
+        continue;
+      }
+
+      if (f.isDirectory) totalDirectories++;
+      else totalFiles++;
+
+      files.push({
+        path: f.path,
+        relativePath: f.relativePath,
+        name: f.name,
+        extension: f.extension,
+        size: f.size,
+        modifiedAt: new Date(f.modifiedAt),
+        isDirectory: f.isDirectory,
+        children: f.isDirectory ? [] : undefined,
+      });
+    }
 
     const tree = buildFileTree(files, result.root);
 
@@ -105,9 +149,9 @@ class TauriDirectoryScanner implements DirectoryScanner {
       root: result.root,
       files,
       tree,
-      totalFiles: result.totalFiles,
-      totalDirectories: result.totalDirectories,
-      ignoredCount: 0,
+      totalFiles,
+      totalDirectories,
+      ignoredCount,
       duration: result.duration,
     };
   }
@@ -144,9 +188,10 @@ class TauriOutputWriter implements OutputWriter {
 
     for (let i = 0; i < files.length; i++) {
       const file = files[i];
-      const outputPath = `${config.outputPath}/${file.path}`;
-      await this.writeFile(file.path, file.content, outputPath);
-      onProgress?.(i + 1, total, file.path);
+      const safeRelPath = assertSafeRelativePath(file.path, "output path");
+      const outputPath = `${config.outputPath}/${safeRelPath}`;
+      await this.writeFile(safeRelPath, file.content, outputPath);
+      onProgress?.(i + 1, total, safeRelPath);
     }
   }
 
@@ -173,11 +218,18 @@ class TauriOutputWriter implements OutputWriter {
   }
 
   async createZip(files: OutputFile[], outputPath: string): Promise<Uint8Array> {
+    if (files.length > CANONICAL_ZIP_SAFETY_LIMITS.maxEntries) {
+      throw new Error(
+        `Output ZIP entry count (${files.length}) exceeds limit (${CANONICAL_ZIP_SAFETY_LIMITS.maxEntries})`
+      );
+    }
+
     const zipFiles = files.map((f) => ({
-      path: f.path,
-      content: typeof f.content === "string"
-        ? Array.from(new TextEncoder().encode(f.content))
-        : Array.from(f.content),
+      path: assertSafeZipEntryPath(f.path),
+      content:
+        typeof f.content === "string"
+          ? Array.from(new TextEncoder().encode(f.content))
+          : Array.from(f.content),
     }));
 
     await invoke("create_zip", {
@@ -185,7 +237,6 @@ class TauriOutputWriter implements OutputWriter {
       files: zipFiles,
     });
 
-    // Read the created ZIP file
     const bytes = await invoke<number[]>("read_file", { path: outputPath });
     return new Uint8Array(bytes);
   }
@@ -195,12 +246,8 @@ class TauriOutputWriter implements OutputWriter {
  * Tauri PDF Converter
  */
 class TauriPdfConverter implements PdfConverter {
-  /**
-   * Analyze PDF without full conversion
-   */
   async analyze(content: Uint8Array): Promise<PdfAnalysis> {
-    // Write content to temp file and analyze
-    const tempPath = `/tmp/flatpack-analyze-${Date.now()}.pdf`;
+    const tempPath = makeTempPdfPath("analyze");
     await invoke("write_file", {
       path: tempPath,
       content: Array.from(content),
@@ -211,7 +258,7 @@ class TauriPdfConverter implements PdfConverter {
       return {
         pageCount: info.pageCount,
         hasText: info.hasText,
-        textRatio: info.hasText ? 0.5 : 0, // Estimated
+        textRatio: info.hasText ? 0.5 : 0,
         isScanned: !info.hasText,
         isProtected: false,
         requiresPassword: false,
@@ -219,17 +266,12 @@ class TauriPdfConverter implements PdfConverter {
         author: info.author ?? undefined,
       };
     } finally {
-      // Clean up temp file
       await invoke("delete_path", { path: tempPath }).catch(() => {});
     }
   }
 
-  /**
-   * Extract text from PDF
-   */
   async extractText(content: Uint8Array, _options?: ConversionOptions): Promise<ConversionResult> {
-    // Write content to temp file and convert
-    const tempPath = `/tmp/flatpack-convert-${Date.now()}.pdf`;
+    const tempPath = makeTempPdfPath("convert");
     await invoke("write_file", {
       path: tempPath,
       content: Array.from(content),
@@ -254,16 +296,11 @@ class TauriPdfConverter implements PdfConverter {
         `Failed to extract PDF text: ${error instanceof Error ? error.message : "Unknown error"}`
       );
     } finally {
-      // Clean up temp file
       await invoke("delete_path", { path: tempPath }).catch(() => {});
     }
   }
 
-  /**
-   * Check if OCR is available
-   */
   hasOcrSupport(): boolean {
-    // OCR support requires the optional "ocr" Rust feature
     return false;
   }
 }
@@ -384,7 +421,4 @@ export class TauriAdapter implements PlatformAdapter {
   }
 }
 
-/**
- * Create and export singleton instance
- */
 export const tauriAdapter = new TauriAdapter();

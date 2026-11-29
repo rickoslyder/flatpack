@@ -4,6 +4,13 @@
 
 // Path utilities
 export {
+  utf8ByteLength,
+  truncateToUtf8Bytes,
+  isWindowsReservedName,
+  hasUnsafeControlChars,
+  isSafeRelativePath,
+  assertSafeRelativePath,
+  sanitizeOutputFilename,
   flattenPath,
   sanitizePathPart,
   slugify,
@@ -15,6 +22,16 @@ export {
   getPathDepth,
   resolveCollision,
 } from "./path-utils.js";
+
+// ZIP safety utilities
+export type { ZipEntryMetadata, ZipInspectionResult } from "./zip-safety.js";
+export {
+  DEFAULT_ZIP_SAFETY_LIMITS,
+  isZipBuffer,
+  assertSafeZipEntryPath,
+  inspectZipArchive,
+  assertSafeZipArchive,
+} from "./zip-safety.js";
 
 // String utilities
 export {

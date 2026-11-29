@@ -1,6 +1,6 @@
 /**
  * Preview generator
- * Generates complete processing plan for user preview
+ * Generates a deterministic, collision-free processing plan for user preview
  */
 
 import type {
@@ -13,8 +13,14 @@ import type {
   PlanningWarning,
   FileAction,
 } from "../types/index.js";
-import { TIER_LIMITS, PROCESSING_LIMITS } from "../constants/index.js";
-import { flattenFilePath, estimateChunkCount } from "../processors/index.js";
+import { TIER_LIMITS, PROCESSING_LIMITS, OUTPUT_FILES } from "../constants/index.js";
+import { FILE_TIER_DEFAULT_ACTION } from "../state/index.js";
+import {
+  flattenFilePath,
+  generateBundleName,
+  estimateChunkCount,
+  isValidFilename,
+} from "../processors/index.js";
 import { analyzeTierFit } from "./tier-optimizer.js";
 import { calculateBundles, optimizeBundlingPlan } from "./bundling-strategy.js";
 import { resolveNamingCollisions } from "./naming-resolver.js";
@@ -29,8 +35,13 @@ export interface PlanOptions {
   outputExtension?: string;
 }
 
+const RESERVED_SYSTEM_OUTPUTS = new Set<string>([
+  OUTPUT_FILES.MANIFEST,
+  OUTPUT_FILES.MASTER_STRUCTURE,
+]);
+
 /**
- * Generate a complete processing plan
+ * Generate a complete, deterministic processing plan
  */
 export function generateProcessingPlan(
   files: AnalyzedFile[],
@@ -38,9 +49,15 @@ export function generateProcessingPlan(
   options?: PlanOptions
 ): ProcessingPlan {
   const warnings: PlanningWarning[] = [];
+  const outputExtension = options?.outputExtension || ".md";
+
+  // Sort inputs deterministically
+  const sortedInputs = [...files].sort((a, b) =>
+    a.relativePath.localeCompare(b.relativePath)
+  );
 
   // Analyze tier fit
-  const tierAnalysis = analyzeTierFit(files, config);
+  const tierAnalysis = analyzeTierFit(sortedInputs, config);
 
   // Add tier warnings
   for (const warning of tierAnalysis.warnings) {
@@ -50,34 +67,46 @@ export function generateProcessingPlan(
     });
   }
 
-  // Get processable files
-  const processableFiles = files.filter(
+  const processableFiles = sortedInputs.filter(
     (f) => !f.isDirectory && f.tier !== "unsupported"
   );
-  const unsupportedFiles = files.filter(
+  const unsupportedFiles = sortedInputs.filter(
     (f) => !f.isDirectory && f.tier === "unsupported"
   );
 
-  // Determine bundling plan if needed
+  // Determine bundling plan if needed (accounting for chunk expansion)
   let bundlingPlan = null;
   if (tierAnalysis.needsBundling || options?.forceBundling) {
-    const targetCount = TIER_LIMITS[config.tier].maxSources;
-    bundlingPlan = calculateBundles(processableFiles, targetCount);
+    const chunkExpansion = tierAnalysis.oversizedFiles.reduce(
+      (sum, f) => sum + Math.max(0, f.estimatedChunks - 1),
+      0
+    );
+    const targetCount = Math.max(
+      1,
+      TIER_LIMITS[config.tier].maxSources - chunkExpansion
+    );
+    bundlingPlan = calculateBundles(processableFiles, targetCount, {
+      maxWordsPerBundle: Math.min(
+        PROCESSING_LIMITS.CHUNK_THRESHOLD,
+        TIER_LIMITS[config.tier].maxWordsPerSource
+      ),
+    });
     bundlingPlan = optimizeBundlingPlan(
       bundlingPlan,
-      PROCESSING_LIMITS.CHUNK_THRESHOLD
+      Math.min(
+        PROCESSING_LIMITS.CHUNK_THRESHOLD,
+        TIER_LIMITS[config.tier].maxWordsPerSource
+      )
     );
   }
 
-  // Build planned files list
   const plannedFiles: PlannedFile[] = [];
   const bundles: Bundle[] = [];
   const skipped: PlannedFile[] = [];
 
-  // Track names for collision detection
+  // Track proposed output names for deterministic two-pass collision resolution
   const proposedNames = new Map<string, string>();
 
-  // Process individual files (not bundled)
   const individualFiles = bundlingPlan
     ? bundlingPlan.individualFiles
     : processableFiles;
@@ -86,7 +115,7 @@ export function generateProcessingPlan(
     const action = determineAction(file, config);
     const outputName = flattenFilePath(file.relativePath, {
       separator: config.pathSeparator,
-      outputExtension: options?.outputExtension || ".md",
+      outputExtension,
     });
 
     proposedNames.set(file.relativePath, outputName);
@@ -106,13 +135,15 @@ export function generateProcessingPlan(
     });
   }
 
-  // Process bundles
+  // Process bundles with unique deterministic IDs and separator-aware sanitized filenames
   if (bundlingPlan) {
-    for (const bundleCandidate of bundlingPlan.foldersToBundle) {
-      const bundleId = `bundle-${bundleCandidate.path || "root"}`;
-      const outputName = bundleCandidate.path
-        ? `${bundleCandidate.path.replace(/\//g, "_")}_bundle.md`
-        : "root_bundle.md";
+    for (let i = 0; i < bundlingPlan.foldersToBundle.length; i++) {
+      const bundleCandidate = bundlingPlan.foldersToBundle[i]!;
+      const bundleId = `bundle-${i}-${bundleCandidate.path || "root"}`;
+      const outputName = generateBundleName(bundleCandidate.path || "root", {
+        separator: config.pathSeparator,
+        outputExtension,
+      });
 
       proposedNames.set(bundleId, outputName);
 
@@ -125,7 +156,6 @@ export function generateProcessingPlan(
         depth: bundleCandidate.depth,
       };
 
-      // Add files to bundle
       for (const file of bundleCandidate.files) {
         const filePlan: PlannedFile = {
           source: file,
@@ -145,19 +175,26 @@ export function generateProcessingPlan(
 
   // Process unsupported files
   for (const file of unsupportedFiles) {
+    const safeFailName = flattenFilePath(file.name, {
+      separator: config.pathSeparator,
+      outputExtension: file.extension ? `.${file.extension}` : "",
+    });
     skipped.push({
       source: file,
       action: "fail",
-      outputName: file.name,
-      outputPath: `_failures/${file.name}`,
+      outputName: safeFailName,
+      outputPath: `${OUTPUT_FILES.FAILURES_FOLDER}/${safeFailName}`,
       priority: 0,
     });
   }
 
-  // Resolve naming collisions
-  const namingResult = resolveNamingCollisions(proposedNames, config.pathSeparator);
+  // Resolve naming collisions while protecting FLATPACK_MANIFEST.json & 00_MASTER_STRUCTURE.md
+  const namingResult = resolveNamingCollisions(
+    proposedNames,
+    config.pathSeparator,
+    RESERVED_SYSTEM_OUTPUTS
+  );
 
-  // Apply resolved names
   for (const planned of plannedFiles) {
     if (planned.action !== "merge") {
       const resolved = namingResult.nameMapping.get(planned.source.relativePath);
@@ -168,7 +205,6 @@ export function generateProcessingPlan(
     }
   }
 
-  // Apply to bundles
   for (const bundle of bundles) {
     const resolved = namingResult.nameMapping.get(bundle.id);
     if (resolved) {
@@ -180,7 +216,6 @@ export function generateProcessingPlan(
     }
   }
 
-  // Add collision warnings
   for (const collision of namingResult.collisions) {
     warnings.push({
       code: "naming_collision",
@@ -189,7 +224,6 @@ export function generateProcessingPlan(
     });
   }
 
-  // Calculate summary
   const summary = calculateSummary(plannedFiles, bundles, skipped, config);
 
   return {
@@ -203,51 +237,34 @@ export function generateProcessingPlan(
 }
 
 /**
- * Determine the action for a file
+ * Determine the action for a file using canonical FILE_TIER_DEFAULT_ACTION policy.
  */
 function determineAction(file: AnalyzedFile, config: FlatpackConfig): FileAction {
-  // Check for unsupported
   if (file.tier === "unsupported") {
-    return "fail";
+    return FILE_TIER_DEFAULT_ACTION.unsupported;
   }
 
-  // Check if needs OCR
-  if (file.requiresOcr) {
-    return "ocr";
+  if (file.requiresOcr || file.tier === "ocr") {
+    return FILE_TIER_DEFAULT_ACTION.ocr;
   }
 
-  // Check if needs chunking
   const maxWords = TIER_LIMITS[config.tier].maxWordsPerSource;
   if (file.wordCount > maxWords) {
     return "chunk";
   }
 
-  // Check tier
-  if (file.tier === "passthrough") {
-    return "keep";
-  }
-
-  if (file.tier === "conversion") {
-    return "convert";
-  }
-
-  return "keep";
+  return FILE_TIER_DEFAULT_ACTION[file.tier];
 }
 
 /**
  * Calculate processing priority
  */
 function calculatePriority(file: AnalyzedFile, action: FileAction): number {
-  // Higher priority = processed first
   let priority = 50;
 
-  // OCR files are lower priority (slower)
   if (action === "ocr") priority -= 20;
-
-  // Large files are lower priority
   if (file.wordCount > 100000) priority -= 10;
 
-  // Root level files are higher priority
   const depth = file.relativePath.split("/").length - 1;
   priority += Math.max(0, 10 - depth);
 
@@ -283,9 +300,9 @@ function calculateSummary(
 
     if (file.action === "ocr") {
       ocrFileCount++;
-      estimatedTotalTime += 30000; // 30s per OCR file estimate
+      estimatedTotalTime += 30000;
     } else {
-      estimatedTotalTime += 100; // 100ms per regular file
+      estimatedTotalTime += 100;
     }
   }
 
@@ -293,17 +310,17 @@ function calculateSummary(
     byAction.fail++;
   }
 
-  // Calculate output file count
   const individualOutputs = files.filter((f) => f.action !== "merge").length;
   const bundleOutputs = bundles.length;
   const chunkExpansion = files
     .filter((f) => f.action === "chunk")
-    .reduce((sum, f) => sum + (f.chunkCount || 1) - 1, 0);
+    .reduce((sum, f) => sum + Math.max(0, (f.chunkCount || 1) - 1), 0);
 
   const totalOutputFiles = individualOutputs + bundleOutputs + chunkExpansion;
 
   const tierLimits = TIER_LIMITS[config.tier];
-  const tierUsagePercent = (totalOutputFiles / tierLimits.maxSources) * 100;
+  const tierUsagePercent =
+    tierLimits.maxSources > 0 ? (totalOutputFiles / tierLimits.maxSources) * 100 : 100;
 
   return {
     totalInputFiles: files.length + skipped.length,
@@ -326,30 +343,45 @@ export function validatePlan(plan: ProcessingPlan): {
 } {
   const errors: string[] = [];
 
-  // Check for empty plan
   if (plan.files.length === 0) {
     errors.push("Processing plan has no files");
   }
 
-  // Check for duplicate output names
   const outputNames = new Set<string>();
+  const reservedLower = new Set(
+    Array.from(RESERVED_SYSTEM_OUTPUTS, (n) => n.toLowerCase())
+  );
+
   for (const file of plan.files) {
-    if (file.action === "merge") continue; // Bundled files share names
-    if (outputNames.has(file.outputName.toLowerCase())) {
+    if (file.action === "merge") continue;
+    if (!isValidFilename(file.outputName)) {
+      errors.push(`Invalid output filename: ${file.outputName}`);
+    }
+    const lower = file.outputName.toLowerCase();
+    if (reservedLower.has(lower)) {
+      errors.push(`Output name conflicts with system file: ${file.outputName}`);
+    }
+    if (outputNames.has(lower)) {
       errors.push(`Duplicate output name: ${file.outputName}`);
     }
-    outputNames.add(file.outputName.toLowerCase());
+    outputNames.add(lower);
   }
 
-  // Check bundles
   for (const bundle of plan.bundles) {
     if (bundle.files.length === 0) {
       errors.push(`Empty bundle: ${bundle.id}`);
     }
-    if (outputNames.has(bundle.outputName.toLowerCase())) {
+    if (!isValidFilename(bundle.outputName)) {
+      errors.push(`Invalid bundle filename: ${bundle.outputName}`);
+    }
+    const lower = bundle.outputName.toLowerCase();
+    if (reservedLower.has(lower)) {
+      errors.push(`Bundle name conflicts with system file: ${bundle.outputName}`);
+    }
+    if (outputNames.has(lower)) {
       errors.push(`Bundle name conflicts: ${bundle.outputName}`);
     }
-    outputNames.add(bundle.outputName.toLowerCase());
+    outputNames.add(lower);
   }
 
   return {

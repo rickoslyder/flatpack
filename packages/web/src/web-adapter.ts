@@ -1,6 +1,8 @@
 /**
  * Web Platform Adapter
  * Browser-specific implementation of PlatformAdapter using File System Access API
+ * Hardened with ignore/depth/abort enforcement, path traversal checks, ZIP caps,
+ * and leak-free Blob URL cleanup.
  */
 
 import type {
@@ -17,33 +19,29 @@ import type {
   OutputConfig,
   OutputProgress,
 } from "@flatpack/core";
-import { buildFileTree } from "@flatpack/core";
+import {
+  buildFileTree,
+  createIgnoreMatcher,
+  getMaxDepth,
+  shouldAbort,
+  assertSafeRelativePath,
+  assertSafeZipEntryPath,
+  getExtension,
+  CANONICAL_ZIP_SAFETY_LIMITS,
+  utf8ByteLength,
+  type GlobMatcher,
+} from "@flatpack/core";
 
-/**
- * Check if File System Access API is supported
- */
 const hasFileSystemAccessApi = typeof window !== "undefined" && "showDirectoryPicker" in window;
 
-/**
- * Web platform capabilities
- */
 const webCapabilities: PlatformCapabilities = {
   hasFileSystemAccess: hasFileSystemAccessApi,
   hasNativeDialogs: hasFileSystemAccessApi,
-  hasOcrSupport: false, // No OCR in browser
+  hasOcrSupport: false,
   hasZipSupport: true,
   maxFileSize: 500 * 1024 * 1024, // 500MB
   platformName: "web",
 };
-
-/**
- * Get file extension from name
- */
-function getExtension(name: string): string {
-  const lastDot = name.lastIndexOf(".");
-  if (lastDot === -1 || lastDot === 0) return "";
-  return name.slice(lastDot + 1).toLowerCase();
-}
 
 /**
  * Web Directory Scanner using File System Access API
@@ -66,14 +64,28 @@ class WebDirectoryScanner implements DirectoryScanner {
 
     const startTime = Date.now();
     const files: ScannedFile[] = [];
+    const ignoreMatcher = createIgnoreMatcher(options);
+    const maxDepth = getMaxDepth(options);
     let totalFiles = 0;
     let totalDirectories = 0;
     let ignoredCount = 0;
 
-    await this.scanDirectory(this.handle, "", files, options, (isDir) => {
-      if (isDir) totalDirectories++;
-      else totalFiles++;
-    });
+    await this.scanDirectory(
+      this.handle,
+      "",
+      0,
+      maxDepth,
+      ignoreMatcher,
+      files,
+      options,
+      (isDir) => {
+        if (isDir) totalDirectories++;
+        else totalFiles++;
+      },
+      () => {
+        ignoredCount++;
+      }
+    );
 
     const root = this.rootPath || path;
     const tree = buildFileTree(files, root);
@@ -92,18 +104,39 @@ class WebDirectoryScanner implements DirectoryScanner {
   private async scanDirectory(
     handle: FileSystemDirectoryHandle,
     basePath: string,
+    depth: number,
+    maxDepth: number,
+    ignoreMatcher: GlobMatcher,
     files: ScannedFile[],
-    options?: ScanOptions,
-    onScan?: (isDirectory: boolean) => void
+    options: ScanOptions | undefined,
+    onScan: (isDirectory: boolean) => void,
+    onIgnore: () => void
   ): Promise<void> {
+    if (shouldAbort(options)) {
+      throw new Error("Processing aborted");
+    }
+    if (depth >= maxDepth) {
+      return;
+    }
+
     try {
       for await (const entry of handle.values()) {
+        if (shouldAbort(options)) {
+          throw new Error("Processing aborted");
+        }
+
         const relativePath = basePath ? `${basePath}/${entry.name}` : entry.name;
+
+        if (ignoreMatcher.matches(relativePath)) {
+          onIgnore();
+          continue;
+        }
+
         const fullPath = `${this.rootPath}/${relativePath}`;
 
         try {
           if (entry.kind === "directory") {
-            onScan?.(true);
+            onScan(true);
             const dirFile: ScannedFile = {
               path: fullPath,
               relativePath,
@@ -115,15 +148,20 @@ class WebDirectoryScanner implements DirectoryScanner {
               children: [],
             };
             files.push(dirFile);
+            options?.onProgress?.(files.length, relativePath);
             await this.scanDirectory(
               entry as FileSystemDirectoryHandle,
               relativePath,
+              depth + 1,
+              maxDepth,
+              ignoreMatcher,
               files,
               options,
-              onScan
+              onScan,
+              onIgnore
             );
           } else {
-            onScan?.(false);
+            onScan(false);
             const file = await (entry as FileSystemFileHandle).getFile();
             files.push({
               path: fullPath,
@@ -134,18 +172,33 @@ class WebDirectoryScanner implements DirectoryScanner {
               modifiedAt: new Date(file.lastModified),
               isDirectory: false,
             });
+            options?.onProgress?.(files.length, relativePath);
           }
         } catch (err) {
+          if (shouldAbort(options)) {
+            throw err;
+          }
           console.error(`Error scanning ${relativePath}:`, err);
         }
       }
     } catch (err) {
+      if (shouldAbort(options)) {
+        throw err;
+      }
       console.error(`Error scanning directory ${basePath}:`, err);
     }
   }
 
+  private resolveSafeSegments(path: string): string[] {
+    let relativePath = path;
+    if (this.rootPath && path.startsWith(this.rootPath + "/")) {
+      relativePath = path.slice(this.rootPath.length + 1);
+    }
+    const safeRelative = assertSafeRelativePath(relativePath, "file path");
+    return safeRelative.split("/");
+  }
+
   async readFile(path: string): Promise<Uint8Array> {
-    // Check cache first
     const cached = this.fileCache.get(path);
     if (cached) return cached;
 
@@ -153,13 +206,7 @@ class WebDirectoryScanner implements DirectoryScanner {
       throw new Error("No directory handle set");
     }
 
-    // Strip root path if present
-    let relativePath = path;
-    if (path.startsWith(this.rootPath + "/")) {
-      relativePath = path.slice(this.rootPath.length + 1);
-    }
-
-    const parts = relativePath.split("/").filter(Boolean);
+    const parts = this.resolveSafeSegments(path);
     const fileName = parts.pop()!;
     let currentHandle: FileSystemDirectoryHandle = this.handle;
 
@@ -171,7 +218,6 @@ class WebDirectoryScanner implements DirectoryScanner {
     const file = await fileHandle.getFile();
     const data = new Uint8Array(await file.arrayBuffer());
 
-    // Cache for future reads
     this.fileCache.set(path, data);
     return data;
   }
@@ -180,12 +226,7 @@ class WebDirectoryScanner implements DirectoryScanner {
     if (!this.handle) return false;
 
     try {
-      let relativePath = path;
-      if (path.startsWith(this.rootPath + "/")) {
-        relativePath = path.slice(this.rootPath.length + 1);
-      }
-
-      const parts = relativePath.split("/").filter(Boolean);
+      const parts = this.resolveSafeSegments(path);
       const name = parts.pop()!;
       let currentHandle: FileSystemDirectoryHandle = this.handle;
 
@@ -210,12 +251,7 @@ class WebDirectoryScanner implements DirectoryScanner {
       throw new Error("No directory handle set");
     }
 
-    let relativePath = path;
-    if (path.startsWith(this.rootPath + "/")) {
-      relativePath = path.slice(this.rootPath.length + 1);
-    }
-
-    const parts = relativePath.split("/").filter(Boolean);
+    const parts = this.resolveSafeSegments(path);
     const name = parts.pop()!;
     let currentHandle: FileSystemDirectoryHandle = this.handle;
 
@@ -232,7 +268,6 @@ class WebDirectoryScanner implements DirectoryScanner {
         isDirectory: false,
       };
     } catch {
-      // Try as directory
       await currentHandle.getDirectoryHandle(name);
       return {
         size: 0,
@@ -263,40 +298,41 @@ class WebOutputWriter implements OutputWriter {
     let current = 0;
 
     for (const file of files) {
-      const outputPath = `${config.outputPath}/${file.path}`;
-      await this.writeFile(file.path, file.content, outputPath);
+      const safePath = assertSafeRelativePath(file.path, "output path");
+      const outputPath = `${config.outputPath}/${safePath}`;
+      await this.writeFile(safePath, file.content, outputPath);
       current++;
-      onProgress?.(current, total, file.path);
+      onProgress?.(current, total, safePath);
     }
   }
 
   async writeFile(path: string, content: string | Uint8Array, _outputPath: string): Promise<void> {
+    const safePath = assertSafeRelativePath(path, "output path");
     if (this.outputHandle) {
-      // Use File System Access API
-      const parts = path.split("/");
+      const parts = safePath.split("/");
       const fileName = parts.pop()!;
       let currentHandle = this.outputHandle;
 
-      // Create directories if needed
       for (const part of parts) {
-        if (part) {
-          currentHandle = await currentHandle.getDirectoryHandle(part, { create: true });
-        }
+        currentHandle = await currentHandle.getDirectoryHandle(part, { create: true });
       }
 
       const fileHandle = await currentHandle.getFileHandle(fileName, { create: true });
       const writable = await fileHandle.createWritable();
-      await writable.write(content);
-      await writable.close();
+      try {
+        await writable.write(content);
+      } finally {
+        await writable.close();
+      }
     } else {
-      // Store in memory for later ZIP creation
-      this.files.set(path, content);
+      this.files.set(safePath, content);
     }
   }
 
   async createDirectory(path: string): Promise<void> {
+    const safePath = assertSafeRelativePath(path, "directory path");
     if (this.outputHandle) {
-      const parts = path.split("/").filter(Boolean);
+      const parts = safePath.split("/");
       let currentHandle = this.outputHandle;
       for (const part of parts) {
         currentHandle = await currentHandle.getDirectoryHandle(part, { create: true });
@@ -305,14 +341,14 @@ class WebOutputWriter implements OutputWriter {
   }
 
   async copyFile(sourcePath: string, destPath: string): Promise<void> {
-    // In web, we need to read and write
     throw new Error(`copyFile not implemented in web: ${sourcePath} -> ${destPath}`);
   }
 
   async exists(path: string): Promise<boolean> {
+    const safePath = assertSafeRelativePath(path, "output path");
     if (this.outputHandle) {
       try {
-        const parts = path.split("/").filter(Boolean);
+        const parts = safePath.split("/");
         const name = parts.pop()!;
         let currentHandle = this.outputHandle;
 
@@ -331,19 +367,32 @@ class WebOutputWriter implements OutputWriter {
         return false;
       }
     }
-    return this.files.has(path);
+    return this.files.has(safePath);
   }
 
   async createZip(files: OutputFile[], _outputPath: string): Promise<Uint8Array> {
-    const JSZip = (await import("jszip")).default;
-    const zip = new JSZip();
-
-    for (const file of files) {
-      zip.file(file.path, file.content);
+    if (files.length > CANONICAL_ZIP_SAFETY_LIMITS.maxEntries) {
+      throw new Error(
+        `Output ZIP entry count (${files.length}) exceeds limit (${CANONICAL_ZIP_SAFETY_LIMITS.maxEntries})`
+      );
     }
 
-    const blob = await zip.generateAsync({ type: "uint8array" });
-    return blob;
+    const JSZip = (await import("jszip")).default;
+    const zip = new JSZip();
+    let totalBytes = 0;
+
+    for (const file of files) {
+      const safePath = assertSafeZipEntryPath(file.path);
+      const entryBytes =
+        typeof file.content === "string" ? utf8ByteLength(file.content) : file.content.byteLength;
+      totalBytes += entryBytes;
+      if (totalBytes > CANONICAL_ZIP_SAFETY_LIMITS.maxTotalUncompressedBytes) {
+        throw new Error("Output ZIP uncompressed payload exceeds safety limit");
+      }
+      zip.file(safePath, file.content);
+    }
+
+    return zip.generateAsync({ type: "uint8array" });
   }
 
   getFiles(): Map<string, Uint8Array | string> {
@@ -372,9 +421,6 @@ export class WebAdapter implements PlatformAdapter {
     return this.writer;
   }
 
-  // getPdfConverter is optional and not implemented in web version
-  // PDF conversion handled separately via pdfjs-dist
-
   async selectFolder(_options?: DialogOptions): Promise<SelectionResult | null> {
     if (!hasFileSystemAccessApi) {
       console.warn("File System Access API not supported");
@@ -395,7 +441,7 @@ export class WebAdapter implements PlatformAdapter {
       };
     } catch (error) {
       if ((error as Error).name === "AbortError") {
-        return null; // User cancelled
+        return null;
       }
       throw error;
     }
@@ -508,7 +554,6 @@ export class WebAdapter implements PlatformAdapter {
   }
 
   async delete(_path: string): Promise<void> {
-    // Limited support in File System Access API
     throw new Error("Delete not supported in web version");
   }
 
@@ -517,25 +562,38 @@ export class WebAdapter implements PlatformAdapter {
   }
 
   async downloadAsZip(files: Map<string, Uint8Array | string>, fileName: string): Promise<void> {
-    // Dynamic import of JSZip
+    if (files.size > CANONICAL_ZIP_SAFETY_LIMITS.maxEntries) {
+      throw new Error(
+        `Output ZIP entry count (${files.size}) exceeds limit (${CANONICAL_ZIP_SAFETY_LIMITS.maxEntries})`
+      );
+    }
+
     const JSZip = (await import("jszip")).default;
     const zip = new JSZip();
+    let totalBytes = 0;
 
     for (const [path, content] of files) {
-      zip.file(path, content);
+      const safePath = assertSafeZipEntryPath(path);
+      const entryBytes =
+        typeof content === "string" ? utf8ByteLength(content) : content.byteLength;
+      totalBytes += entryBytes;
+      if (totalBytes > CANONICAL_ZIP_SAFETY_LIMITS.maxTotalUncompressedBytes) {
+        throw new Error("Output ZIP uncompressed payload exceeds safety limit");
+      }
+      zip.file(safePath, content);
     }
 
     const blob = await zip.generateAsync({ type: "blob" });
     const url = URL.createObjectURL(blob);
-    const a = document.createElement("a");
-    a.href = url;
-    a.download = fileName;
-    a.click();
-    URL.revokeObjectURL(url);
+    try {
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = assertSafeRelativePath(fileName, "download filename");
+      a.click();
+    } finally {
+      URL.revokeObjectURL(url);
+    }
   }
 }
 
-/**
- * Create and export singleton instance
- */
 export const webAdapter = new WebAdapter();

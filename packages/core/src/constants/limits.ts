@@ -1,42 +1,22 @@
 /**
  * NotebookLM and processing limits
+ * Derived directly from canonical state tables (single source of truth).
  */
 
 import type { NotebookTier, TierLimits } from "../types/index.js";
+import {
+  CANONICAL_TIER_LIMITS,
+  CANONICAL_PROCESSING_LIMITS,
+} from "../state/index.js";
 
 /** NotebookLM tier limits */
 export const TIER_LIMITS: Record<NotebookTier, TierLimits> = {
-  free: {
-    maxSources: 50,
-    maxWordsPerSource: 500_000,
-    maxFileSizePerSource: 200 * 1024 * 1024, // 200MB
-  },
-  pro: {
-    maxSources: 300,
-    maxWordsPerSource: 500_000,
-    maxFileSizePerSource: 200 * 1024 * 1024, // 200MB
-  },
+  free: { ...CANONICAL_TIER_LIMITS.free },
+  pro: { ...CANONICAL_TIER_LIMITS.pro },
 };
 
 /** Processing thresholds */
-export const PROCESSING_LIMITS = {
-  /** Hard limit for chunking (words) */
-  CHUNK_THRESHOLD: 450_000,
-  /** Soft warning threshold (words) - user configurable */
-  DEFAULT_SOFT_WARNING: 200_000,
-  /** Maximum file size for web processing (bytes) */
-  WEB_MAX_FILE_SIZE: 2 * 1024 * 1024 * 1024, // 2GB
-  /** Minimum word count for meaningful chunking */
-  MIN_CHUNK_WORDS: 1_000,
-  /** Overlap words for chunked content */
-  CHUNK_OVERLAP_WORDS: 100,
-  /** Maximum depth for directory scanning */
-  MAX_DIRECTORY_DEPTH: 50,
-  /** Maximum files per bundle */
-  MAX_FILES_PER_BUNDLE: 100,
-  /** Target bundle size (words) */
-  TARGET_BUNDLE_SIZE: 50_000,
-} as const;
+export const PROCESSING_LIMITS = CANONICAL_PROCESSING_LIMITS;
 
 /** Warning thresholds */
 export const WARNING_THRESHOLDS = {

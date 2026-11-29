@@ -1,11 +1,18 @@
 /**
  * Naming resolver
- * Resolves filename collisions with numeric suffixes
+ * Resolves filename collisions deterministically with case-insensitive uniqueness,
+ * cross-platform sanitization, and 255-byte UTF-8 enforcement.
  */
 
 import type { PathSeparator } from "../types/index.js";
-import { PATH_SEPARATORS } from "../constants/index.js";
-import { getExtension } from "../utils/index.js";
+import { PATH_SEPARATORS, PROCESSING_LIMITS } from "../constants/index.js";
+import {
+  getExtension,
+  sanitizeOutputFilename,
+  utf8ByteLength,
+  truncateToUtf8Bytes,
+} from "../utils/index.js";
+import { isValidFilename } from "../processors/flattener.js";
 
 /**
  * A naming collision
@@ -31,136 +38,191 @@ export interface NamingResult {
   warnings: string[];
 }
 
+function buildLowercaseSet(names: ReadonlySet<string>): Set<string> {
+  const lower = new Set<string>();
+  for (const name of names) {
+    lower.add(name.toLowerCase());
+  }
+  return lower;
+}
+
 /**
- * Resolve naming collisions for a set of proposed names
+ * Resolve naming collisions for a set of proposed names.
+ * Uses a deterministic two-pass algorithm:
+ * - Pass 1 reserves all primary (first) owners of each distinct proposed name (plus any reservedNames).
+ * - Pass 2 assigns numeric suffixes to secondary colliding paths against the COMPLETE reserved set,
+ *   preventing secondary collisions (e.g. a/foo.md + b/foo.md + c/foo_1.md -> foo.md, foo_2.md, foo_1.md).
  */
 export function resolveNamingCollisions(
-  proposedNames: Map<string, string>, // path -> proposed name
-  separator: PathSeparator = "underscore"
+  proposedNames: Map<string, string>,
+  separator: PathSeparator = "underscore",
+  reservedNames?: ReadonlySet<string>
 ): NamingResult {
   const sep = PATH_SEPARATORS[separator];
   const nameMapping = new Map<string, string>();
   const collisions: NamingCollision[] = [];
   const warnings: string[] = [];
 
-  // Group by proposed name (case-insensitive)
-  const byName = new Map<string, string[]>();
-  for (const [path, name] of proposedNames) {
-    const lowerName = name.toLowerCase();
-    const existing = byName.get(lowerName);
-    if (existing) {
-      existing.push(path);
+  // Sanitize all proposed names first and group by case-insensitive name
+  const sanitizedByPath = new Map<string, string>();
+  const byLowerName = new Map<string, string[]>();
+
+  const sortedEntries = Array.from(proposedNames.entries()).sort(([a], [b]) =>
+    a.localeCompare(b)
+  );
+
+  for (const [path, rawName] of sortedEntries) {
+    const safeName = sanitizeOutputFilename(rawName, sep);
+    sanitizedByPath.set(path, safeName);
+    const lowerName = safeName.toLowerCase();
+    const group = byLowerName.get(lowerName);
+    if (group) {
+      group.push(path);
     } else {
-      byName.set(lowerName, [path]);
+      byLowerName.set(lowerName, [path]);
     }
   }
 
-  // Track used names (case-insensitive)
-  const usedNames = new Set<string>();
+  // Track all reserved names case-insensitively
+  const usedNames = reservedNames ? buildLowercaseSet(reservedNames) : new Set<string>();
 
-  // Process each group
-  for (const [_lowerName, paths] of byName) {
-    if (paths.length === 1) {
-      // No collision
-      const path = paths[0]!;
-      const name = proposedNames.get(path)!;
-      nameMapping.set(path, name);
-      usedNames.add(name.toLowerCase());
+  const sortedGroups = Array.from(byLowerName.entries()).sort(([a], [b]) =>
+    a.localeCompare(b)
+  );
+
+  // Pass 1: assign primary owner for every group that does not collide with reservedNames
+  const deferredCollisions: Array<{
+    originalName: string;
+    paths: string[];
+    primaryAssigned: boolean;
+  }> = [];
+
+  for (const [lowerName, paths] of sortedGroups) {
+    const primaryPath = paths[0]!;
+    const primaryName = sanitizedByPath.get(primaryPath)!;
+    const blockedByReserved = usedNames.has(lowerName);
+
+    if (!blockedByReserved) {
+      nameMapping.set(primaryPath, primaryName);
+      usedNames.add(lowerName);
+
+      if (paths.length > 1) {
+        deferredCollisions.push({
+          originalName: primaryName,
+          paths,
+          primaryAssigned: true,
+        });
+      }
     } else {
-      // Collision - need to resolve
-      const collision: NamingCollision = {
-        originalName: proposedNames.get(paths[0]!)!,
-        collidingPaths: paths,
-        resolvedNames: new Map(),
-      };
+      deferredCollisions.push({
+        originalName: primaryName,
+        paths,
+        primaryAssigned: false,
+      });
+    }
+  }
 
-      for (let i = 0; i < paths.length; i++) {
-        const path = paths[i]!;
-        const originalName = proposedNames.get(path)!;
-        let resolvedName: string;
+  // Pass 2: assign suffixed names for colliding / reserved-blocked paths against FULL usedNames set
+  for (const item of deferredCollisions) {
+    const collision: NamingCollision = {
+      originalName: item.originalName,
+      collidingPaths: [...item.paths],
+      resolvedNames: new Map(),
+    };
 
-        if (i === 0) {
-          // First file keeps original name
-          resolvedName = originalName;
-        } else {
-          // Add numeric suffix
-          resolvedName = addNumericSuffix(originalName, i, sep, usedNames);
-        }
+    for (let i = 0; i < item.paths.length; i++) {
+      const path = item.paths[i]!;
+      const originalName = sanitizedByPath.get(path)!;
 
-        nameMapping.set(path, resolvedName);
-        usedNames.add(resolvedName.toLowerCase());
-        collision.resolvedNames.set(path, resolvedName);
+      if (i === 0 && item.primaryAssigned) {
+        collision.resolvedNames.set(path, originalName);
+        continue;
       }
 
-      collisions.push(collision);
-      warnings.push(
-        `Naming collision: ${paths.length} files would have been named "${collision.originalName}"`
-      );
+      const startIndex = item.primaryAssigned ? i : i + 1;
+      const resolvedName = addNumericSuffix(originalName, startIndex, sep, usedNames);
+      nameMapping.set(path, resolvedName);
+      usedNames.add(resolvedName.toLowerCase());
+      collision.resolvedNames.set(path, resolvedName);
     }
+
+    collisions.push(collision);
+    warnings.push(
+      `Naming collision: ${item.paths.length} file(s) conflicted with "${collision.originalName}"`
+    );
   }
 
   return { nameMapping, collisions, warnings };
 }
 
 /**
- * Add a numeric suffix to resolve collision
+ * Add a numeric suffix to resolve collision while preserving UTF-8 <= 255 byte bound.
  */
 function addNumericSuffix(
   name: string,
   index: number,
   separator: string,
-  usedNames: Set<string>
+  usedLowerNames: Set<string>
 ): string {
-  const ext = getExtension(name);
-  const base = ext ? name.slice(0, -(ext.length + 1)) : name;
+  const safeName = sanitizeOutputFilename(name, separator);
+  const ext = getExtension(safeName);
+  const base = ext ? safeName.slice(0, -(ext.length + 1)) : safeName;
   const extension = ext ? `.${ext}` : "";
 
-  let suffix = index;
+  let suffix = Math.max(1, index);
   let newName: string;
 
   do {
-    newName = `${base}${separator}${suffix}${extension}`;
+    const suffixText = `${separator}${suffix}`;
+    const budget = Math.max(
+      1,
+      PROCESSING_LIMITS.MAX_FILENAME_BYTES -
+        utf8ByteLength(suffixText) -
+        utf8ByteLength(extension)
+    );
+    const trimmedBase = truncateToUtf8Bytes(base, budget).replace(/[\s.]+$/g, "") || "file";
+    newName = `${trimmedBase}${suffixText}${extension}`;
     suffix++;
-  } while (usedNames.has(newName.toLowerCase()));
+  } while (usedLowerNames.has(newName.toLowerCase()));
 
   return newName;
 }
 
 /**
- * Check if a name would collide with existing names
+ * Check if a name would collide with existing names (case-insensitive regardless of set casing).
  */
 export function wouldCollide(
   name: string,
   existingNames: Set<string>
 ): boolean {
-  return existingNames.has(name.toLowerCase());
+  const target = name.toLowerCase();
+  if (existingNames.has(target)) {
+    return true;
+  }
+  for (const existing of existingNames) {
+    if (existing.toLowerCase() === target) {
+      return true;
+    }
+  }
+  return false;
 }
 
 /**
- * Generate a unique name
+ * Generate a unique name (case-insensitive & byte-length safe).
  */
 export function generateUniqueName(
   baseName: string,
   existingNames: Set<string>,
   separator: string = "_"
 ): string {
-  if (!wouldCollide(baseName, existingNames)) {
-    return baseName;
+  const safeName = sanitizeOutputFilename(baseName, separator);
+  const lowerExisting = buildLowercaseSet(existingNames);
+
+  if (!lowerExisting.has(safeName.toLowerCase())) {
+    return safeName;
   }
 
-  const ext = getExtension(baseName);
-  const base = ext ? baseName.slice(0, -(ext.length + 1)) : baseName;
-  const extension = ext ? `.${ext}` : "";
-
-  let counter = 1;
-  let newName: string;
-
-  do {
-    newName = `${base}${separator}${counter}${extension}`;
-    counter++;
-  } while (wouldCollide(newName, existingNames));
-
-  return newName;
+  return addNumericSuffix(safeName, 1, separator, lowerExisting);
 }
 
 /**
@@ -173,27 +235,19 @@ export function validateNamingScheme(
   const usedNames = new Set<string>();
 
   for (const [path, name] of nameMapping) {
-    // Check for empty names
     if (!name || name.trim().length === 0) {
       errors.push(`Empty name for path: ${path}`);
       continue;
     }
 
-    // Check for duplicate names (case-insensitive)
     const lowerName = name.toLowerCase();
     if (usedNames.has(lowerName)) {
       errors.push(`Duplicate name: ${name}`);
     }
     usedNames.add(lowerName);
 
-    // Check for invalid characters
-    if (/[<>:"/\\|?*]/.test(name)) {
-      errors.push(`Invalid characters in name: ${name}`);
-    }
-
-    // Check length
-    if (name.length > 255) {
-      errors.push(`Name too long (${name.length} chars): ${name.slice(0, 50)}...`);
+    if (!isValidFilename(name)) {
+      errors.push(`Invalid cross-platform filename: ${name.slice(0, 80)}`);
     }
   }
 
@@ -204,7 +258,7 @@ export function validateNamingScheme(
 }
 
 /**
- * Create a naming scheme for chunked files
+ * Create a collision-free naming scheme for chunked files.
  */
 export function createChunkNamingScheme(
   baseName: string,
@@ -212,21 +266,30 @@ export function createChunkNamingScheme(
   existingNames: Set<string>,
   separator: string = "_"
 ): string[] {
-  const ext = getExtension(baseName);
-  const base = ext ? baseName.slice(0, -(ext.length + 1)) : baseName;
+  const count = Math.max(1, Math.floor(chunkCount));
+  const safeBaseName = sanitizeOutputFilename(baseName, separator);
+  const ext = getExtension(safeBaseName);
+  const base = ext ? safeBaseName.slice(0, -(ext.length + 1)) : safeBaseName;
   const extension = ext ? `.${ext}` : ".md";
 
-  const padLength = String(chunkCount).length;
+  const padLength = String(count).length;
   const names: string[] = [];
-  const tempUsed = new Set(existingNames);
+  const tempUsed = buildLowercaseSet(existingNames);
 
-  for (let i = 1; i <= chunkCount; i++) {
+  for (let i = 1; i <= count; i++) {
     const partNum = String(i).padStart(padLength, "0");
-    let name = `${base}${separator}Part${partNum}${extension}`;
+    const partTag = `${separator}Part${partNum}`;
+    const budget = Math.max(
+      1,
+      PROCESSING_LIMITS.MAX_FILENAME_BYTES -
+        utf8ByteLength(partTag) -
+        utf8ByteLength(extension)
+    );
+    const trimmedBase = truncateToUtf8Bytes(base, budget).replace(/[\s.]+$/g, "") || "file";
+    let name = `${trimmedBase}${partTag}${extension}`;
 
-    // Handle collisions
-    if (wouldCollide(name, tempUsed)) {
-      name = generateUniqueName(name, tempUsed, separator);
+    if (tempUsed.has(name.toLowerCase())) {
+      name = addNumericSuffix(name, 1, separator, tempUsed);
     }
 
     names.push(name);

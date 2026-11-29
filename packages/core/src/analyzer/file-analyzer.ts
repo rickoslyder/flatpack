@@ -34,6 +34,8 @@ export interface AnalyzeOptions {
   deepAnalysis?: boolean;
   /** Progress callback */
   onProgress?: (analyzed: number, total: number, current: string) => void;
+  /** Abort signal for cancellation */
+  signal?: AbortSignal;
 }
 
 /**
@@ -43,6 +45,10 @@ export async function analyzeFile(
   file: ScannedFile,
   options: AnalyzeOptions
 ): Promise<AnalyzedFile> {
+  if (options.signal?.aborted) {
+    throw new Error("Processing aborted");
+  }
+
   const { config, allFiles, readFile, deepAnalysis = true } = options;
 
   // Classify the file
@@ -60,6 +66,9 @@ export async function analyzeFile(
   if (deepAnalysis && classification.canProcess && classification.tier !== "ocr") {
     try {
       const buffer = await readFile(file.path);
+      if (options.signal?.aborted) {
+        throw new Error("Processing aborted");
+      }
       const encodingInfo = detectEncoding(buffer);
       encoding = encodingInfo.encoding;
 
@@ -70,6 +79,9 @@ export async function analyzeFile(
         warnings.push(createWarning("binary_content", file.path));
       }
     } catch (error) {
+      if (options.signal?.aborted) {
+        throw new Error("Processing aborted");
+      }
       warnings.push({
         code: "encoding_issue",
         message: `Failed to read file: ${error instanceof Error ? error.message : "Unknown error"}`,
@@ -130,6 +142,10 @@ export async function analyzeFiles(
   for (const file of files) {
     if (file.isDirectory) continue;
 
+    if (options.signal?.aborted) {
+      throw new Error("Processing aborted");
+    }
+
     const result = await analyzeFile(file, options);
     analyzed.push(result);
 
@@ -153,14 +169,14 @@ function createWarning(
     case "large_file":
       return {
         code,
-        message: `File has ${formatNumber(wordCount!)} words, approaching limit`,
+        message: `File has ${formatNumber(wordCount ?? 0)} words, approaching limit`,
         severity: "warning",
       };
 
     case "exceeds_limit":
       return {
         code,
-        message: `File exceeds word limit with ${formatNumber(wordCount!)} words, will be chunked`,
+        message: `File exceeds word limit with ${formatNumber(wordCount ?? 0)} words, will be chunked`,
         severity: "warning",
       };
 
@@ -256,7 +272,9 @@ export function getAnalysisSummary(files: AnalyzedFile[]): AnalysisSummary {
 
   for (const file of files) {
     summary.totalWords += file.wordCount;
-    summary.byTier[file.tier] = (summary.byTier[file.tier] || 0) + 1;
+    if (Object.prototype.hasOwnProperty.call(summary.byTier, file.tier)) {
+      summary.byTier[file.tier] = (summary.byTier[file.tier] ?? 0) + 1;
+    }
 
     if (file.requiresOcr) summary.ocrFiles++;
 

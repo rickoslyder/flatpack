@@ -1,30 +1,22 @@
 /**
  * DOCX to Markdown converter
- * Uses mammoth.js for conversion (requires runtime dependency)
+ * Validates ZIP archive safety before delegating to mammoth.js.
  */
 
 import type { ConversionResult, ConversionOptions, ConversionMetadata } from "./base-converter.js";
 import { successResult, failureResult } from "./base-converter.js";
-import { countWords } from "../utils/index.js";
+import { CANONICAL_ZIP_SAFETY_LIMITS } from "../state/index.js";
+import { assertSafeZipArchive, countWords, isZipBuffer } from "../utils/index.js";
 
-/**
- * Mammoth conversion options type
- */
 interface MammothOptions {
   styleMap?: string[];
 }
 
-/**
- * Mammoth result type
- */
 interface MammothResult {
   value: string;
   messages: Array<{ type: string; message: string }>;
 }
 
-/**
- * Mammoth module type
- */
 interface MammothModule {
   convertToMarkdown: (
     input: { arrayBuffer: ArrayBuffer },
@@ -42,7 +34,17 @@ export async function convertDocx(
   _options?: ConversionOptions
 ): Promise<ConversionResult> {
   try {
-    // Dynamic import of mammoth
+    if (content.byteLength > CANONICAL_ZIP_SAFETY_LIMITS.maxArchiveBytes) {
+      return failureResult(
+        `DOCX file size (${content.byteLength} bytes) exceeds safety limit`
+      );
+    }
+
+    // Enforce ZIP bomb, entry-count, and zip-slip caps before loading mammoth
+    if (isZipBuffer(content)) {
+      assertSafeZipArchive(content);
+    }
+
     let mammoth: MammothModule;
     try {
       mammoth = (await import("mammoth")) as unknown as MammothModule;
@@ -57,7 +59,6 @@ export async function convertDocx(
       content.byteOffset + content.byteLength
     ) as ArrayBuffer;
 
-    // Custom style mapping for better Markdown output
     const styleMap = [
       "p[style-name='Heading 1'] => h1:fresh",
       "p[style-name='Heading 2'] => h2:fresh",
@@ -69,19 +70,13 @@ export async function convertDocx(
       "r[style-name='Emphasis'] => em",
     ];
 
-    const result = await mammoth.convertToMarkdown(
-      { arrayBuffer },
-      { styleMap }
-    );
+    const result = await mammoth.convertToMarkdown({ arrayBuffer }, { styleMap });
 
     const warnings: string[] = result.messages
       .filter((m) => m.type === "warning")
       .map((m) => m.message);
 
-    // Clean up the Markdown
-    let markdown = result.value;
-    markdown = cleanupDocxMarkdown(markdown);
-
+    const markdown = cleanupDocxMarkdown(result.value);
     const wordCount = countWords(markdown);
 
     const metadata: ConversionMetadata = {
@@ -96,34 +91,16 @@ export async function convertDocx(
   }
 }
 
-/**
- * Clean up mammoth's Markdown output
- */
 function cleanupDocxMarkdown(markdown: string): string {
-  let cleaned = markdown;
-
-  // Fix multiple consecutive blank lines
-  cleaned = cleaned.replace(/\n{3,}/g, "\n\n");
-
-  // Fix heading spacing
-  cleaned = cleaned.replace(/\n(#{1,6})\s/g, "\n\n$1 ");
-
-  // Fix list spacing
-  cleaned = cleaned.replace(/\n(\s*[-*])\s/g, "\n$1 ");
-  cleaned = cleaned.replace(/\n(\s*\d+\.)\s/g, "\n$1 ");
-
-  // Remove empty paragraphs
-  cleaned = cleaned.replace(/\n\n\n+/g, "\n\n");
-
-  // Trim
-  cleaned = cleaned.trim();
-
-  return cleaned;
+  return markdown
+    .replace(/\n{3,}/g, "\n\n")
+    .replace(/\n(#{1,6})\s/g, "\n\n$1 ")
+    .replace(/\n(\s*[-*])\s/g, "\n$1 ")
+    .replace(/\n(\s*\d+\.)\s/g, "\n$1 ")
+    .replace(/\n\n\n+/g, "\n\n")
+    .trim();
 }
 
-/**
- * DOCX converter implementation
- */
 export const docxConverter = {
   name: "docx",
   extensions: ["docx", "doc"],

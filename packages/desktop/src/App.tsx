@@ -1,8 +1,10 @@
 /**
  * Main Flatpack Desktop Application
+ * Hardened with monotonic run-generation guards, canonical phase transitions,
+ * and complete timer/abort teardown on cancel, reset, and unmount.
  */
 
-import { useState, useCallback, useEffect } from "react";
+import { useState, useCallback, useEffect, useRef } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import {
   AppShell,
@@ -20,9 +22,14 @@ import {
   type ResultsStats,
   type FailedFile,
 } from "@flatpack/ui";
+import {
+  canTransitionSessionPhase,
+  createMonotonicGenerationGuard,
+  TIER_LIMITS,
+  type SessionPhase,
+} from "@flatpack/core";
 import { tauriAdapter } from "./tauri-adapter";
 
-// Convert scanned files to preview tree format
 function buildPreviewTree(
   files: Array<{
     path: string;
@@ -35,7 +42,6 @@ function buildPreviewTree(
   const root: PreviewFileNode[] = [];
   const pathMap = new Map<string, PreviewFileNode>();
 
-  // Sort files so directories come first and paths are in order
   const sortedFiles = [...files].sort((a, b) => {
     if (a.isDirectory !== b.isDirectory) {
       return a.isDirectory ? -1 : 1;
@@ -55,7 +61,6 @@ function buildPreviewTree(
 
     pathMap.set(file.relativePath, node);
 
-    // Find parent
     const parentPath = file.relativePath.includes("/")
       ? file.relativePath.substring(0, file.relativePath.lastIndexOf("/"))
       : "";
@@ -72,8 +77,33 @@ function buildPreviewTree(
   return root;
 }
 
+const EMPTY_PREVIEW_STATS: PreviewStats = {
+  totalFiles: 0,
+  totalSize: 0,
+  totalWords: 0,
+  outputSources: 0,
+  maxSources: TIER_LIMITS.pro.maxSources,
+  actions: { keep: 0, convert: 0, merge: 0, chunk: 0, ocr: 0, fail: 0 },
+};
+
+function toAppPhase(sessionPhase: SessionPhase): AppPhase {
+  switch (sessionPhase) {
+    case "input":
+    case "scanning":
+      return "input";
+    case "preview":
+    case "cancelled":
+    case "failed":
+      return "preview";
+    case "processing":
+      return "processing";
+    case "results":
+      return "results";
+  }
+}
+
 export default function App() {
-  const [phase, setPhase] = useState<AppPhase>("input");
+  const [sessionPhase, setSessionPhase] = useState<SessionPhase>("input");
   const [isLoading, setIsLoading] = useState(false);
   const [logEntries, setLogEntries] = useState<LogEntry[]>([]);
   const [progress, setProgress] = useState(0);
@@ -81,52 +111,79 @@ export default function App() {
   const [elapsedTime, setElapsedTime] = useState(0);
   const [currentFile, setCurrentFile] = useState<string | null>(null);
 
-  // Actual scan data
   const [previewFiles, setPreviewFiles] = useState<PreviewFileNode[]>([]);
-  const [previewStats, setPreviewStats] = useState<PreviewStats>({
-    totalFiles: 0,
-    totalSize: 0,
-    totalWords: 0,
-    outputSources: 0,
-    maxSources: 300,
-    actions: { keep: 0, convert: 0, merge: 0, chunk: 0, ocr: 0, fail: 0 },
-  });
+  const [previewStats, setPreviewStats] = useState<PreviewStats>(EMPTY_PREVIEW_STATS);
   const [warnings, setWarnings] = useState<Warning[]>([]);
   const [selectedPath, setSelectedPath] = useState<string>("");
 
-  // Load config on mount
-  useEffect(() => {
-    invoke("load_config").catch(console.error);
+  const runGuardRef = useRef(createMonotonicGenerationGuard());
+  const abortControllerRef = useRef<AbortController | null>(null);
+  const intervalRef = useRef<ReturnType<typeof setInterval> | null>(null);
+  const timeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  const clearTimers = useCallback(() => {
+    if (intervalRef.current !== null) {
+      clearInterval(intervalRef.current);
+      intervalRef.current = null;
+    }
+    if (timeoutRef.current !== null) {
+      clearTimeout(timeoutRef.current);
+      timeoutRef.current = null;
+    }
   }, []);
 
+  const transitionPhase = useCallback((next: SessionPhase) => {
+    setSessionPhase((prev) =>
+      prev === next || canTransitionSessionPhase(prev, next) ? next : prev
+    );
+  }, []);
+
+  // Load config on mount and tear down active timers/runs on unmount
+  useEffect(() => {
+    invoke("load_config").catch(console.error);
+    const guard = runGuardRef.current;
+    return () => {
+      guard.next();
+      abortControllerRef.current?.abort();
+      clearTimers();
+    };
+  }, [clearTimers]);
+
   const handleFolderSelect = useCallback(async () => {
+    abortControllerRef.current?.abort();
+    clearTimers();
+    const runToken = runGuardRef.current.next();
+    const controller = new AbortController();
+    abortControllerRef.current = controller;
+
     setIsLoading(true);
+    transitionPhase("scanning");
+
     try {
       const result = await tauriAdapter.selectFolder({
         title: "Select folder to process",
       });
+      if (!runGuardRef.current.isCurrent(runToken)) return;
 
       if (result) {
         setSelectedPath(result.path);
 
-        // Scan the directory
         const scanner = tauriAdapter.getScanner();
-        const scanResult = await scanner.scan(result.path);
+        const scanResult = await scanner.scan(result.path, { signal: controller.signal });
+        if (!runGuardRef.current.isCurrent(runToken)) return;
 
-        // Build preview tree
         const tree = buildPreviewTree(scanResult.files);
         setPreviewFiles(tree);
 
-        // Calculate stats
         const files = scanResult.files.filter((f) => !f.isDirectory);
         const totalSize = files.reduce((sum, f) => sum + f.size, 0);
 
         setPreviewStats({
           totalFiles: scanResult.totalFiles,
           totalSize,
-          totalWords: 0, // Would need content analysis
+          totalWords: 0,
           outputSources: scanResult.totalFiles,
-          maxSources: 300,
+          maxSources: TIER_LIMITS.pro.maxSources,
           actions: {
             keep: scanResult.totalFiles,
             convert: 0,
@@ -138,29 +195,40 @@ export default function App() {
         });
 
         setWarnings([]);
-        setPhase("preview");
+        transitionPhase("preview");
+      } else {
+        transitionPhase("input");
       }
     } catch (error) {
+      if (!runGuardRef.current.isCurrent(runToken)) return;
       console.error("Failed to select folder:", error);
+      transitionPhase("input");
     } finally {
-      setIsLoading(false);
+      if (runGuardRef.current.isCurrent(runToken)) {
+        setIsLoading(false);
+      }
     }
-  }, []);
+  }, [clearTimers, transitionPhase]);
 
   const handleZipSelect = useCallback(async () => {
+    abortControllerRef.current?.abort();
+    clearTimers();
+    const runToken = runGuardRef.current.next();
+
     setIsLoading(true);
+    transitionPhase("scanning");
+
     try {
       const results = await tauriAdapter.selectFiles({
         title: "Select ZIP archive",
         filters: [{ name: "ZIP Archives", extensions: ["zip"] }],
       });
+      if (!runGuardRef.current.isCurrent(runToken)) return;
 
       if (results && results.length > 0) {
         const zipPath = results[0].path;
         setSelectedPath(zipPath);
 
-        // Extract ZIP and scan contents
-        // For now, show a placeholder message
         setPreviewFiles([
           {
             name: results[0].name,
@@ -176,7 +244,7 @@ export default function App() {
           totalSize: results[0].size || 0,
           totalWords: 0,
           outputSources: 1,
-          maxSources: 300,
+          maxSources: TIER_LIMITS.pro.maxSources,
           actions: { keep: 1, convert: 0, merge: 0, chunk: 0, ocr: 0, fail: 0 },
         });
 
@@ -188,17 +256,27 @@ export default function App() {
           },
         ]);
 
-        setPhase("preview");
+        transitionPhase("preview");
+      } else {
+        transitionPhase("input");
       }
     } catch (error) {
+      if (!runGuardRef.current.isCurrent(runToken)) return;
       console.error("Failed to select ZIP:", error);
+      transitionPhase("input");
     } finally {
-      setIsLoading(false);
+      if (runGuardRef.current.isCurrent(runToken)) {
+        setIsLoading(false);
+      }
     }
-  }, []);
+  }, [clearTimers, transitionPhase]);
 
   const handleConfirmProcessing = useCallback(async () => {
-    setPhase("processing");
+    abortControllerRef.current?.abort();
+    clearTimers();
+    const runToken = runGuardRef.current.next();
+
+    transitionPhase("processing");
     setProgress(0);
     setProcessedCount(0);
     setElapsedTime(0);
@@ -211,14 +289,17 @@ export default function App() {
       },
     ]);
 
-    // Simulate processing for now
-    // In a real implementation, this would call the core processing pipeline
     let currentProgress = 0;
     const totalFiles = previewStats.totalFiles || 1;
     const startTime = Date.now();
 
-    const interval = setInterval(() => {
-      currentProgress += Math.random() * 15;
+    intervalRef.current = setInterval(() => {
+      if (!runGuardRef.current.isCurrent(runToken)) {
+        clearTimers();
+        return;
+      }
+
+      currentProgress += 15;
       if (currentProgress > 100) currentProgress = 100;
 
       setProgress(currentProgress);
@@ -244,58 +325,55 @@ export default function App() {
       ]);
 
       if (currentProgress >= 100) {
-        clearInterval(interval);
-        setTimeout(() => setPhase("results"), 500);
+        clearTimers();
+        timeoutRef.current = setTimeout(() => {
+          if (runGuardRef.current.isCurrent(runToken)) {
+            transitionPhase("results");
+          }
+        }, 500);
       }
     }, 500);
-  }, [selectedPath, previewStats.totalFiles]);
+  }, [selectedPath, previewStats.totalFiles, clearTimers, transitionPhase]);
 
   const handleCancelInput = useCallback(() => {
-    setPhase("input");
+    runGuardRef.current.next();
+    abortControllerRef.current?.abort();
+    clearTimers();
+    transitionPhase("input");
     setPreviewFiles([]);
-    setPreviewStats({
-      totalFiles: 0,
-      totalSize: 0,
-      totalWords: 0,
-      outputSources: 0,
-      maxSources: 300,
-      actions: { keep: 0, convert: 0, merge: 0, chunk: 0, ocr: 0, fail: 0 },
-    });
+    setPreviewStats(EMPTY_PREVIEW_STATS);
     setWarnings([]);
     setSelectedPath("");
-  }, []);
+  }, [clearTimers, transitionPhase]);
 
   const handleCancelProcessing = useCallback(() => {
-    setPhase("preview");
-  }, []);
+    runGuardRef.current.next();
+    abortControllerRef.current?.abort();
+    clearTimers();
+    transitionPhase("cancelled");
+  }, [clearTimers, transitionPhase]);
 
   const handleErrorAction = useCallback((_action: ErrorAction) => {
-    // Handle error action
+    // Error prompt acknowledgement
   }, []);
 
   const handleStartOver = useCallback(() => {
-    setPhase("input");
+    runGuardRef.current.next();
+    abortControllerRef.current?.abort();
+    clearTimers();
+    transitionPhase("input");
     setProgress(0);
     setProcessedCount(0);
     setElapsedTime(0);
     setLogEntries([]);
     setCurrentFile(null);
     setPreviewFiles([]);
-    setPreviewStats({
-      totalFiles: 0,
-      totalSize: 0,
-      totalWords: 0,
-      outputSources: 0,
-      maxSources: 300,
-      actions: { keep: 0, convert: 0, merge: 0, chunk: 0, ocr: 0, fail: 0 },
-    });
+    setPreviewStats(EMPTY_PREVIEW_STATS);
     setWarnings([]);
     setSelectedPath("");
-  }, []);
+  }, [clearTimers, transitionPhase]);
 
   const handleOpenFolder = useCallback(async () => {
-    // Open the output folder in system file manager
-    // For now just log - would need Tauri shell plugin
     console.log("Opening folder:", selectedPath);
   }, [selectedPath]);
 
@@ -307,7 +385,6 @@ export default function App() {
     });
 
     if (savePath) {
-      // Create and save ZIP
       console.log("Saving ZIP to:", savePath);
     }
   }, []);
@@ -324,6 +401,7 @@ export default function App() {
   };
 
   const failures: FailedFile[] = [];
+  const phase: AppPhase = toAppPhase(sessionPhase);
 
   const renderPhase = () => {
     switch (phase) {

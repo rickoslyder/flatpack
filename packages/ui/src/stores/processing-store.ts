@@ -1,24 +1,25 @@
 /**
  * Processing store
- * Manages real-time processing state and progress
+ * Manages real-time processing state and progress with:
+ * - Canonical PipelineStage state-machine transition enforcement
+ * - Monotonic runGeneration token to reject stale async updates
+ * - Guaranteed AbortController teardown on restart, cancel, and reset
  */
 
 import { create } from "zustand";
-import type { ProcessingError, FileAction } from "@flatpack/core";
+import {
+  canTransitionPipelineStage,
+  isPipelineStageActive,
+  isPipelineStageTerminal,
+  type ProcessingError,
+  type FileAction,
+  type PipelineStage,
+} from "@flatpack/core";
 
 /**
- * Processing phase
+ * Processing phase (canonical PipelineStage)
  */
-export type ProcessingPhase =
-  | "idle"
-  | "scanning"
-  | "analyzing"
-  | "planning"
-  | "processing"
-  | "writing"
-  | "complete"
-  | "error"
-  | "cancelled";
+export type ProcessingPhase = PipelineStage;
 
 /**
  * File processing status
@@ -53,6 +54,8 @@ export interface ProcessingStats {
 export interface ProcessingState {
   /** Current phase */
   phase: ProcessingPhase;
+  /** Monotonic run generation (incremented on every start/cancel/reset) */
+  runGeneration: number;
   /** Overall progress (0-100) */
   progress: number;
   /** Current file being processed */
@@ -68,29 +71,30 @@ export interface ProcessingState {
   /** Abort controller */
   abortController: AbortController | null;
 
-  /** Start processing */
+  /** Start processing (aborts any prior run and increments runGeneration) */
   startProcessing: () => AbortController;
-  /** Update phase */
-  setPhase: (phase: ProcessingPhase, message?: string) => void;
-  /** Update progress */
-  setProgress: (progress: number, currentFile?: string) => void;
-  /** Update file status */
-  setFileStatus: (path: string, status: Partial<FileStatus>) => void;
-  /** Add error */
-  addError: (error: ProcessingError) => void;
-  /** Update stats */
-  updateStats: (stats: Partial<ProcessingStats>) => void;
-  /** Cancel processing */
+  /** Update phase (enforces canonical transitions and optional generation guard) */
+  setPhase: (phase: ProcessingPhase, message?: string, expectedGeneration?: number) => boolean;
+  /** Update progress (drops updates from stale generations or terminal states) */
+  setProgress: (progress: number, currentFile?: string, expectedGeneration?: number) => void;
+  /** Update file status (drops updates from stale generations) */
+  setFileStatus: (
+    path: string,
+    status: Partial<FileStatus>,
+    expectedGeneration?: number
+  ) => void;
+  /** Add error (drops updates from stale generations) */
+  addError: (error: ProcessingError, expectedGeneration?: number) => void;
+  /** Update stats (drops updates from stale generations) */
+  updateStats: (stats: Partial<ProcessingStats>, expectedGeneration?: number) => void;
+  /** Cancel processing (aborts signal and invalidates current runGeneration) */
   cancel: () => void;
-  /** Complete processing */
-  complete: (success: boolean) => void;
-  /** Reset */
+  /** Complete processing (enforces canonical transitions and optional generation guard) */
+  complete: (success: boolean, expectedGeneration?: number) => boolean;
+  /** Reset (aborts any active run and increments runGeneration) */
   reset: () => void;
 }
 
-/**
- * Initial stats
- */
 const initialStats: ProcessingStats = {
   filesProcessed: 0,
   filesTotal: 0,
@@ -103,11 +107,16 @@ const initialStats: ProcessingStats = {
   endTime: null,
 };
 
+function isStaleGeneration(current: number, expected?: number): boolean {
+  return expected !== undefined && expected !== current;
+}
+
 /**
  * Processing store
  */
 export const useProcessingStore = create<ProcessingState>((set, get) => ({
   phase: "idle",
+  runGeneration: 0,
   progress: 0,
   currentFile: null,
   message: "",
@@ -117,9 +126,15 @@ export const useProcessingStore = create<ProcessingState>((set, get) => ({
   abortController: null,
 
   startProcessing: () => {
+    const prev = get();
+    prev.abortController?.abort();
+
     const controller = new AbortController();
+    const nextGeneration = prev.runGeneration + 1;
+
     set({
       phase: "scanning",
+      runGeneration: nextGeneration,
       progress: 0,
       currentFile: null,
       message: "Starting...",
@@ -131,64 +146,110 @@ export const useProcessingStore = create<ProcessingState>((set, get) => ({
     return controller;
   },
 
-  setPhase: (phase, message) =>
-    set((state) => ({
+  setPhase: (phase, message, expectedGeneration) => {
+    const state = get();
+    if (isStaleGeneration(state.runGeneration, expectedGeneration)) {
+      return false;
+    }
+    if (phase !== state.phase && !canTransitionPipelineStage(state.phase, phase)) {
+      return false;
+    }
+
+    set({
       phase,
       message: message || getPhaseMessage(phase),
-      // Reset progress on phase change
       progress: phase === state.phase ? state.progress : 0,
-    })),
+    });
+    return true;
+  },
 
-  setProgress: (progress, currentFile) =>
-    set((state) => ({
-      progress,
-      currentFile: currentFile ?? state.currentFile,
-    })),
-
-  setFileStatus: (path, status) =>
+  setProgress: (progress, currentFile, expectedGeneration) =>
     set((state) => {
+      if (
+        isStaleGeneration(state.runGeneration, expectedGeneration) ||
+        isPipelineStageTerminal(state.phase)
+      ) {
+        return state;
+      }
+      const clampedProgress = Math.max(0, Math.min(100, progress));
+      return {
+        progress: clampedProgress,
+        currentFile: currentFile ?? state.currentFile,
+      };
+    }),
+
+  setFileStatus: (path, status, expectedGeneration) =>
+    set((state) => {
+      if (isStaleGeneration(state.runGeneration, expectedGeneration)) {
+        return state;
+      }
       const newStatuses = new Map(state.fileStatuses);
       const existing = newStatuses.get(path);
       newStatuses.set(path, { ...existing, ...status, path } as FileStatus);
       return { fileStatuses: newStatuses };
     }),
 
-  addError: (error) =>
-    set((state) => ({
-      errors: [...state.errors, error],
-      stats: {
-        ...state.stats,
-        errorsCount: state.stats.errorsCount + 1,
-      },
-    })),
+  addError: (error, expectedGeneration) =>
+    set((state) => {
+      if (isStaleGeneration(state.runGeneration, expectedGeneration)) {
+        return state;
+      }
+      return {
+        errors: [...state.errors, error],
+        stats: {
+          ...state.stats,
+          errorsCount: state.stats.errorsCount + 1,
+        },
+      };
+    }),
 
-  updateStats: (stats) =>
-    set((state) => ({
-      stats: { ...state.stats, ...stats },
-    })),
+  updateStats: (stats, expectedGeneration) =>
+    set((state) => {
+      if (isStaleGeneration(state.runGeneration, expectedGeneration)) {
+        return state;
+      }
+      return {
+        stats: { ...state.stats, ...stats },
+      };
+    }),
 
   cancel: () => {
-    const { abortController } = get();
-    abortController?.abort();
+    const state = get();
+    state.abortController?.abort();
+    const canCancel = canTransitionPipelineStage(state.phase, "cancelled");
     set({
-      phase: "cancelled",
-      message: "Processing cancelled",
+      phase: canCancel ? "cancelled" : state.phase,
+      runGeneration: state.runGeneration + 1,
+      message: canCancel ? "Processing cancelled" : state.message,
       abortController: null,
     });
   },
 
-  complete: (success) =>
-    set((state) => ({
-      phase: success ? "complete" : "error",
+  complete: (success, expectedGeneration) => {
+    const state = get();
+    if (isStaleGeneration(state.runGeneration, expectedGeneration)) {
+      return false;
+    }
+    const targetPhase: ProcessingPhase = success ? "complete" : "error";
+    if (!canTransitionPipelineStage(state.phase, targetPhase)) {
+      return false;
+    }
+    set({
+      phase: targetPhase,
       progress: 100,
       message: success ? "Processing complete!" : "Processing failed",
       stats: { ...state.stats, endTime: new Date() },
       abortController: null,
-    })),
+    });
+    return true;
+  },
 
-  reset: () =>
+  reset: () => {
+    const prev = get();
+    prev.abortController?.abort();
     set({
       phase: "idle",
+      runGeneration: prev.runGeneration + 1,
       progress: 0,
       currentFile: null,
       message: "",
@@ -196,12 +257,10 @@ export const useProcessingStore = create<ProcessingState>((set, get) => ({
       errors: [],
       stats: initialStats,
       abortController: null,
-    }),
+    });
+  },
 }));
 
-/**
- * Get default message for phase
- */
 function getPhaseMessage(phase: ProcessingPhase): string {
   switch (phase) {
     case "idle":
@@ -222,19 +281,13 @@ function getPhaseMessage(phase: ProcessingPhase): string {
       return "Error occurred";
     case "cancelled":
       return "Cancelled";
-    default:
-      return "";
   }
 }
 
-/**
- * Selector for phase
- */
 export const usePhase = () => useProcessingStore((state) => state.phase);
 
-/**
- * Selector for progress
- */
+export const useRunGeneration = () => useProcessingStore((state) => state.runGeneration);
+
 export const useProgress = () =>
   useProcessingStore((state) => ({
     phase: state.phase,
@@ -243,39 +296,20 @@ export const useProgress = () =>
     message: state.message,
   }));
 
-/**
- * Selector for errors
- */
 export const useErrors = () => useProcessingStore((state) => state.errors);
 
-/**
- * Selector for stats
- */
 export const useStats = () => useProcessingStore((state) => state.stats);
 
-/**
- * Check if processing is active
- */
 export const useIsProcessing = () =>
-  useProcessingStore((state) =>
-    ["scanning", "analyzing", "planning", "processing", "writing"].includes(
-      state.phase
-    )
-  );
+  useProcessingStore((state) => isPipelineStageActive(state.phase));
 
-/**
- * Check if processing is complete
- */
 export const useIsComplete = () =>
   useProcessingStore((state) => state.phase === "complete");
 
-/**
- * Get elapsed time
- */
 export const useElapsedTime = () =>
   useProcessingStore((state) => {
     const { startTime, endTime } = state.stats;
     if (!startTime) return 0;
     const end = endTime || new Date();
-    return end.getTime() - startTime.getTime();
+    return Math.max(0, end.getTime() - startTime.getTime());
   });

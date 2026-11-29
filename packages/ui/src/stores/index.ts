@@ -16,6 +16,8 @@ export {
 // Session store
 export {
   useSessionStore,
+  useSessionPhase,
+  useSessionGeneration,
   useInput,
   usePlan,
   useResults,
@@ -32,6 +34,7 @@ export {
 export {
   useProcessingStore,
   usePhase,
+  useRunGeneration,
   useProgress,
   useErrors,
   useStats,

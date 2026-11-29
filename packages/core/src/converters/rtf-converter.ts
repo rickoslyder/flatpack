@@ -1,11 +1,23 @@
 /**
  * RTF to Markdown converter
- * Extracts plain text from RTF documents
+ * Linear-time O(N) RTF control-code stripper with ignorable-destination support.
  */
 
 import type { ConversionResult, ConversionOptions } from "./base-converter.js";
 import { successResult, failureResult } from "./base-converter.js";
-import { countWords, decodeContent, detectEncoding } from "../utils/index.js";
+import { countWords, decodeContent, detectEncoding, stripBom } from "../utils/index.js";
+
+const SKIP_GROUPS = new Set([
+  "fonttbl",
+  "colortbl",
+  "stylesheet",
+  "info",
+  "pict",
+  "object",
+  "datafield",
+  "themedata",
+  "colorschememapping",
+]);
 
 /**
  * Convert RTF to Markdown
@@ -17,9 +29,8 @@ export async function convertRtf(
 ): Promise<ConversionResult> {
   try {
     const encodingInfo = detectEncoding(content);
-    const rtfContent = decodeContent(content, encodingInfo.encoding);
+    const rtfContent = stripBom(decodeContent(content, encodingInfo.encoding));
 
-    // Verify it's actually RTF
     if (!rtfContent.startsWith("{\\rtf")) {
       return failureResult("File does not appear to be a valid RTF document");
     }
@@ -36,43 +47,35 @@ export async function convertRtf(
 }
 
 /**
- * Strip RTF control codes and extract plain text
+ * Strip RTF control codes and extract plain text in strict O(N) time.
  */
 function stripRtf(rtf: string): string {
-  // Remove RTF header
-  let text = rtf.replace(/^\{\\rtf\d?/, "");
+  const text = rtf.replace(/^\{\\rtf\d?/, "");
 
-  // Track state for control words
   const output: string[] = [];
   let i = 0;
   let braceDepth = 1;
   let skipGroup = false;
   let skipDepth = 0;
 
-  // Groups to skip (they contain non-text content)
-  const skipGroups = new Set([
-    "fonttbl",
-    "colortbl",
-    "stylesheet",
-    "info",
-    "pict",
-    "object",
-    "datafield",
-    "themedata",
-    "colorschememapping",
-  ]);
-
   while (i < text.length) {
     const char = text[i]!;
 
     if (char === "{") {
       braceDepth++;
-      // Check if this group should be skipped
-      const nextChars = text.slice(i + 1, i + 30);
-      const groupMatch = nextChars.match(/^\\([a-z]+)/);
-      if (groupMatch && skipGroups.has(groupMatch[1]!)) {
-        skipGroup = true;
-        skipDepth = braceDepth;
+      if (!skipGroup) {
+        const window = text.slice(i + 1, i + 32);
+        // Skip ignorable destinations ({\*\...}) and known metadata groups
+        if (window.startsWith("\\*\\")) {
+          skipGroup = true;
+          skipDepth = braceDepth;
+        } else {
+          const groupMatch = window.match(/^\\([a-z]+)/i);
+          if (groupMatch && SKIP_GROUPS.has(groupMatch[1]!.toLowerCase())) {
+            skipGroup = true;
+            skipDepth = braceDepth;
+          }
+        }
       }
       i++;
       continue;
@@ -82,61 +85,61 @@ function stripRtf(rtf: string): string {
       if (skipGroup && braceDepth === skipDepth) {
         skipGroup = false;
       }
-      braceDepth--;
+      braceDepth = Math.max(0, braceDepth - 1);
       i++;
       continue;
     }
 
-    // Skip content in excluded groups
     if (skipGroup) {
       i++;
       continue;
     }
 
     if (char === "\\") {
-      // Control word or escape
-      const remaining = text.slice(i);
+      // Bounded 32-char window prevents O(N^2) allocations
+      const window = text.slice(i, i + 32);
 
-      // Line breaks
-      if (remaining.startsWith("\\par") || remaining.startsWith("\\line")) {
-        output.push("\n");
-        i += remaining.match(/^\\(par|line)\s?/)?.[0].length || 4;
-        continue;
+      if (window.startsWith("\\par") || window.startsWith("\\line")) {
+        const match = window.match(/^\\(par|line)(?![a-zA-Z])\s?/);
+        if (match) {
+          output.push("\n");
+          i += match[0].length;
+          continue;
+        }
       }
 
-      // Tab
-      if (remaining.startsWith("\\tab")) {
-        output.push("\t");
-        i += 4;
-        continue;
+      if (window.startsWith("\\tab")) {
+        const match = window.match(/^\\tab(?![a-zA-Z])\s?/);
+        if (match) {
+          output.push("\t");
+          i += match[0].length;
+          continue;
+        }
       }
 
-      // Non-breaking space
-      if (remaining.startsWith("\\~")) {
+      if (window.startsWith("\\~")) {
         output.push(" ");
         i += 2;
         continue;
       }
 
-      // Escaped characters
-      if (remaining.startsWith("\\\\")) {
+      if (window.startsWith("\\\\")) {
         output.push("\\");
         i += 2;
         continue;
       }
-      if (remaining.startsWith("\\{")) {
+      if (window.startsWith("\\{")) {
         output.push("{");
         i += 2;
         continue;
       }
-      if (remaining.startsWith("\\}")) {
+      if (window.startsWith("\\}")) {
         output.push("}");
         i += 2;
         continue;
       }
 
-      // Hex encoded character
-      const hexMatch = remaining.match(/^\\'([0-9a-f]{2})/i);
+      const hexMatch = window.match(/^\\'([0-9a-f]{2})/i);
       if (hexMatch) {
         const charCode = parseInt(hexMatch[1]!, 16);
         output.push(String.fromCharCode(charCode));
@@ -144,48 +147,35 @@ function stripRtf(rtf: string): string {
         continue;
       }
 
-      // Unicode character
-      const unicodeMatch = remaining.match(/^\\u(-?\d+)/);
+      const unicodeMatch = window.match(/^\\u(-?\d+)\s?/);
       if (unicodeMatch) {
         let charCode = parseInt(unicodeMatch[1]!, 10);
         if (charCode < 0) charCode += 65536;
-        output.push(String.fromCharCode(charCode));
-        // Skip the control word and optional space
+        if (charCode >= 0 && charCode <= 0x10ffff) {
+          output.push(String.fromCodePoint(charCode));
+        }
         i += unicodeMatch[0].length;
-        // Skip replacement char if present
         if (text[i] === "?") i++;
         continue;
       }
 
-      // Skip other control words
-      const ctrlMatch = remaining.match(/^\\[a-z*]+(-?\d+)?\s?/i);
+      const ctrlMatch = window.match(/^\\[a-z*]+(-?\d+)?\s?/i);
       if (ctrlMatch) {
         i += ctrlMatch[0].length;
         continue;
       }
 
-      // Unknown escape, skip just the backslash
       i++;
       continue;
     }
 
-    // Regular character
     if (char !== "\r" && char !== "\n") {
       output.push(char);
     }
     i++;
   }
 
-  // Clean up the result
-  let result = output.join("");
-
-  // Fix multiple newlines
-  result = result.replace(/\n{3,}/g, "\n\n");
-
-  // Trim whitespace
-  result = result.trim();
-
-  return result;
+  return output.join("").replace(/\n{3,}/g, "\n\n").trim();
 }
 
 /**

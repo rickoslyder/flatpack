@@ -1,6 +1,6 @@
 /**
  * Manifest generator
- * Creates FLATPACK_MANIFEST.json with file mapping and statistics
+ * Creates FLATPACK_MANIFEST.json with accurate file mapping, failure accounting, and statistics.
  */
 
 import type {
@@ -26,7 +26,18 @@ export interface ManifestOptions {
 }
 
 /**
- * Generate the manifest from a processing plan and results
+ * Result of processing a single file
+ */
+export interface FileResult {
+  success: boolean;
+  wordCount: number;
+  outputSize: number;
+  totalParts?: number;
+  error?: string;
+}
+
+/**
+ * Generate the manifest from a processing plan and optional per-file execution results.
  */
 export function generateManifest(
   plan: ProcessingPlan,
@@ -36,28 +47,34 @@ export function generateManifest(
 ): FlatpackManifest {
   const entries: ManifestFileEntry[] = [];
   const processedAt = options.endTime || new Date();
-  const duration = processedAt.getTime() - options.startTime.getTime();
+  const duration = Math.max(0, processedAt.getTime() - options.startTime.getTime());
 
-  // Process each planned file
   for (const planned of plan.files) {
-    const result = results?.get(planned.source.relativePath);
+    const result =
+      results?.get(planned.source.relativePath) ??
+      (planned.bundleId ? results?.get(planned.bundleId) : undefined);
+
+    const hasError = Boolean(result?.error) || result?.success === false;
+    const effectiveParts = result?.totalParts ?? planned.chunkCount;
 
     const entry: ManifestFileEntry = {
       originalPath: planned.source.relativePath,
       originalName: planned.source.name,
       outputName: planned.outputName,
-      action: planned.action,
-      wordCount: result?.wordCount ?? planned.source.wordCount,
-      outputSize: result?.outputSize ?? 0,
+      action: hasError
+        ? "fail"
+        : effectiveParts && effectiveParts > 1 && planned.action !== "merge"
+        ? "chunk"
+        : planned.action,
+      wordCount: hasError ? 0 : (result?.wordCount ?? planned.source.wordCount),
+      outputSize: hasError ? 0 : (result?.outputSize ?? 0),
     };
 
-    // Add chunking info
-    if (planned.chunkCount && planned.chunkCount > 1) {
-      entry.totalParts = planned.chunkCount;
-      entry.partNumber = 1; // First part
+    if (!hasError && effectiveParts && effectiveParts > 1) {
+      entry.totalParts = effectiveParts;
+      entry.partNumber = 1;
     }
 
-    // Add bundle info
     if (planned.bundleId) {
       const bundle = plan.bundles.find((b) => b.id === planned.bundleId);
       if (bundle) {
@@ -65,12 +82,10 @@ export function generateManifest(
       }
     }
 
-    // Add warnings
     if (planned.source.warnings.length > 0) {
       entry.warnings = planned.source.warnings.map((w) => w.message);
     }
 
-    // Add error
     if (result?.error) {
       entry.error = result.error;
     }
@@ -78,7 +93,6 @@ export function generateManifest(
     entries.push(entry);
   }
 
-  // Add skipped/failed files
   for (const skipped of plan.skipped) {
     entries.push({
       originalPath: skipped.source.relativePath,
@@ -91,15 +105,13 @@ export function generateManifest(
     });
   }
 
-  // Generate settings
   const settings: ManifestSettings = {
     pathSeparator: config.pathSeparator,
     pdfHandling: config.pdfHandling,
-    ignorePatterns: config.ignorePatterns,
+    ignorePatterns: [...config.ignorePatterns],
     softWarningThreshold: config.softWarningThreshold,
   };
 
-  // Calculate summary
   const summary = calculateManifestSummary(entries, duration);
 
   return {
@@ -114,17 +126,8 @@ export function generateManifest(
 }
 
 /**
- * Result of processing a single file
- */
-export interface FileResult {
-  success: boolean;
-  wordCount: number;
-  outputSize: number;
-  error?: string;
-}
-
-/**
- * Calculate manifest summary from entries
+ * Calculate manifest summary from entries.
+ * Failed/skipped entries are counted under `failed` and NEVER inflate `totalOutputFiles`.
  */
 function calculateManifestSummary(
   entries: ManifestFileEntry[],
@@ -144,10 +147,17 @@ function calculateManifestSummary(
 
   for (const entry of entries) {
     totalInputFiles++;
+
+    if (entry.action === "fail" || entry.action === "skip" || entry.error) {
+      failed++;
+      continue;
+    }
+
     totalWordCount += entry.wordCount;
 
-    if (!outputNames.has(entry.outputName)) {
-      outputNames.add(entry.outputName);
+    const lowerOutput = entry.outputName.toLowerCase();
+    if (!outputNames.has(lowerOutput)) {
+      outputNames.add(lowerOutput);
       totalOutputFiles++;
     }
 
@@ -160,7 +170,7 @@ function calculateManifestSummary(
         break;
       case "chunk":
         chunked++;
-        if (entry.totalParts) {
+        if (entry.totalParts && entry.totalParts > 1) {
           totalOutputFiles += entry.totalParts - 1;
         }
         break;
@@ -169,10 +179,6 @@ function calculateManifestSummary(
         break;
       case "ocr":
         ocrd++;
-        break;
-      case "fail":
-      case "skip":
-        failed++;
         break;
     }
   }
@@ -191,45 +197,34 @@ function calculateManifestSummary(
   };
 }
 
-/**
- * Serialize manifest to JSON
- */
 export function serializeManifest(manifest: FlatpackManifest): string {
   return JSON.stringify(manifest, null, 2);
 }
 
-/**
- * Parse manifest from JSON
- */
 export function parseManifest(json: string): FlatpackManifest {
   const parsed = JSON.parse(json) as FlatpackManifest;
 
-  // Validate version
-  if (!parsed.version) {
+  if (!parsed || typeof parsed !== "object" || !parsed.version) {
     throw new Error("Invalid manifest: missing version");
   }
 
   return parsed;
 }
 
-/**
- * Get files that failed from manifest
- */
 export function getFailedFiles(manifest: FlatpackManifest): ManifestFileEntry[] {
   return manifest.files.filter(
-    (f) => f.action === "fail" || f.action === "skip" || f.error
+    (f) => f.action === "fail" || f.action === "skip" || Boolean(f.error)
   );
 }
 
-/**
- * Get processing statistics from manifest
- */
 export function getStatistics(manifest: FlatpackManifest): {
   successRate: number;
   averageWordCount: number;
   compressionRatio: number;
 } {
-  const successful = manifest.files.filter((f) => !f.error).length;
+  const successful = manifest.files.filter(
+    (f) => f.action !== "fail" && f.action !== "skip" && !f.error
+  ).length;
   const total = manifest.files.length;
 
   return {

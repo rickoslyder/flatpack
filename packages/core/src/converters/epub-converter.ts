@@ -1,15 +1,19 @@
 /**
  * EPUB to Markdown converter
- * Extracts chapters and preserves structure
+ * Validates ZIP bomb, entry-count, zip-slip, and cumulative decompressed byte limits.
  */
 
 import type { ConversionResult, ConversionOptions, ConversionMetadata } from "./base-converter.js";
 import { successResult, failureResult } from "./base-converter.js";
-import { countWords } from "../utils/index.js";
+import { CANONICAL_ZIP_SAFETY_LIMITS } from "../state/index.js";
+import {
+  assertSafeZipArchive,
+  assertSafeZipEntryPath,
+  countWords,
+  utf8ByteLength,
+} from "../utils/index.js";
+import { decodeHtmlEntities, stripDangerousHtmlBlocks } from "./html-converter.js";
 
-/**
- * JSZip types
- */
 interface JSZipModule {
   loadAsync: (data: ArrayBuffer) => Promise<JSZipInstance>;
 }
@@ -24,6 +28,36 @@ interface JSZipFile {
 }
 
 /**
+ * Resolve a relative href inside `opfDir` safely without allowing archive-root escape.
+ */
+function resolveEpubHref(opfDir: string, rawHref: string): string | null {
+  const cleanHref = rawHref.split("#")[0]?.split("?")[0] ?? "";
+  if (!cleanHref) return null;
+
+  const baseParts = opfDir.split("/").filter(Boolean);
+  const relParts = cleanHref.replace(/\\/g, "/").split("/");
+
+  for (const part of relParts) {
+    if (!part || part === ".") continue;
+    if (part === "..") {
+      if (baseParts.length === 0) {
+        return null; // Attempted archive root escape
+      }
+      baseParts.pop();
+    } else {
+      baseParts.push(part);
+    }
+  }
+
+  const joined = baseParts.join("/");
+  try {
+    return assertSafeZipEntryPath(joined);
+  } catch {
+    return null;
+  }
+}
+
+/**
  * Convert EPUB to Markdown
  */
 export async function convertEpub(
@@ -32,7 +66,9 @@ export async function convertEpub(
   _options?: ConversionOptions
 ): Promise<ConversionResult> {
   try {
-    // Dynamic import of JSZip
+    // Enforce ZIP safety limits before decompression
+    assertSafeZipArchive(content);
+
     let JSZip: JSZipModule;
     try {
       const jszip = await import("jszip");
@@ -50,9 +86,21 @@ export async function convertEpub(
 
     const zip = await JSZip.loadAsync(arrayBuffer);
     const warnings: string[] = [];
+    let extractedBytes = 0;
 
-    // Find and parse container.xml to get content.opf path
-    const containerXml = await zip.file("META-INF/container.xml")?.async("string");
+    const readZipTextBounded = async (entryPath: string): Promise<string | null> => {
+      const safePath = assertSafeZipEntryPath(entryPath);
+      const entry = zip.file(safePath);
+      if (!entry) return null;
+      const text = await entry.async("string");
+      extractedBytes += utf8ByteLength(text);
+      if (extractedBytes > CANONICAL_ZIP_SAFETY_LIMITS.maxTotalUncompressedBytes) {
+        throw new Error("EPUB extracted content exceeds total uncompressed byte limit");
+      }
+      return text;
+    };
+
+    const containerXml = await readZipTextBounded("META-INF/container.xml");
     if (!containerXml) {
       return failureResult("Invalid EPUB: missing container.xml");
     }
@@ -62,26 +110,24 @@ export async function convertEpub(
       return failureResult("Invalid EPUB: cannot find content.opf path");
     }
 
-    const opfPath = rootfileMatch[1]!;
+    const opfPath = assertSafeZipEntryPath(rootfileMatch[1]!);
     const opfDir = opfPath.substring(0, opfPath.lastIndexOf("/") + 1);
 
-    // Parse content.opf
-    const opfXml = await zip.file(opfPath)?.async("string");
+    const opfXml = await readZipTextBounded(opfPath);
     if (!opfXml) {
       return failureResult("Invalid EPUB: missing content.opf");
     }
 
-    // Extract metadata
-    const title = opfXml.match(/<dc:title[^>]*>([^<]+)<\/dc:title>/)?.[1];
-    const author = opfXml.match(/<dc:creator[^>]*>([^<]+)<\/dc:creator>/)?.[1];
+    const titleRaw = opfXml.match(/<dc:title[^>]*>([^<]+)<\/dc:title>/)?.[1];
+    const authorRaw = opfXml.match(/<dc:creator[^>]*>([^<]+)<\/dc:creator>/)?.[1];
+    const title = titleRaw ? decodeHtmlEntities(titleRaw.trim()) : undefined;
+    const author = authorRaw ? decodeHtmlEntities(authorRaw.trim()) : undefined;
 
-    // Find spine items (reading order)
     const spineItems = getSpineItems(opfXml, opfDir);
-
-    // Extract content from each spine item
     const chapters: ChapterContent[] = [];
+
     for (const item of spineItems) {
-      const chapterHtml = await zip.file(item.href)?.async("string");
+      const chapterHtml = await readZipTextBounded(item.href);
       if (!chapterHtml) continue;
 
       const chapterText = htmlToPlainText(chapterHtml);
@@ -97,7 +143,6 @@ export async function convertEpub(
       warnings.push("No readable content found in EPUB");
     }
 
-    // Generate Markdown
     const markdown = generateEpubMarkdown(chapters, title, author);
     const wordCount = countWords(markdown);
 
@@ -115,98 +160,56 @@ export async function convertEpub(
   }
 }
 
-/**
- * Chapter content structure
- */
 interface ChapterContent {
   title: string;
   content: string;
 }
 
-/**
- * Spine item from OPF
- */
 interface SpineItem {
   id: string;
   href: string;
   title?: string;
 }
 
-/**
- * Parse spine items from OPF
- */
 function getSpineItems(opfXml: string, opfDir: string): SpineItem[] {
   const items: SpineItem[] = [];
 
-  // Build manifest ID to href map
   const manifestMap = new Map<string, string>();
   const manifestMatches = opfXml.matchAll(/<item[^>]+id="([^"]+)"[^>]+href="([^"]+)"/g);
   for (const match of manifestMatches) {
     manifestMap.set(match[1]!, match[2]!);
   }
 
-  // Get spine order
   const spineMatches = opfXml.matchAll(/<itemref[^>]+idref="([^"]+)"/g);
   for (const match of spineMatches) {
     const id = match[1]!;
-    const href = manifestMap.get(id);
-    if (href) {
-      items.push({
-        id,
-        href: opfDir + href,
-      });
+    const rawHref = manifestMap.get(id);
+    if (!rawHref) continue;
+    const resolved = resolveEpubHref(opfDir, rawHref);
+    if (resolved) {
+      items.push({ id, href: resolved });
     }
   }
 
   return items;
 }
 
-/**
- * Convert HTML to plain text with basic formatting
- */
 function htmlToPlainText(html: string): string {
-  let text = html;
+  let text = stripDangerousHtmlBlocks(html);
 
-  // Remove scripts and styles
-  text = text.replace(/<script[^>]*>[\s\S]*?<\/script>/gi, "");
-  text = text.replace(/<style[^>]*>[\s\S]*?<\/style>/gi, "");
-
-  // Convert headings
-  text = text.replace(/<h1[^>]*>([\s\S]*?)<\/h1>/gi, "\n# $1\n");
-  text = text.replace(/<h2[^>]*>([\s\S]*?)<\/h2>/gi, "\n## $1\n");
-  text = text.replace(/<h3[^>]*>([\s\S]*?)<\/h3>/gi, "\n### $1\n");
-
-  // Convert paragraphs
-  text = text.replace(/<p[^>]*>([\s\S]*?)<\/p>/gi, "\n$1\n");
-
-  // Convert line breaks
+  text = text.replace(/<h1[^>]*>([\s\S]*?)<\/h1\s*>/gi, "\n# $1\n");
+  text = text.replace(/<h2[^>]*>([\s\S]*?)<\/h2\s*>/gi, "\n## $1\n");
+  text = text.replace(/<h3[^>]*>([\s\S]*?)<\/h3\s*>/gi, "\n### $1\n");
+  text = text.replace(/<p[^>]*>([\s\S]*?)<\/p\s*>/gi, "\n$1\n");
   text = text.replace(/<br\s*\/?>/gi, "\n");
-
-  // Convert emphasis
-  text = text.replace(/<(strong|b)[^>]*>([\s\S]*?)<\/\1>/gi, "**$2**");
-  text = text.replace(/<(em|i)[^>]*>([\s\S]*?)<\/\1>/gi, "*$2*");
-
-  // Remove remaining tags
+  text = text.replace(/<(strong|b)\b[^>]*>([\s\S]*?)<\/\1\s*>/gi, "**$2**");
+  text = text.replace(/<(em|i)\b[^>]*>([\s\S]*?)<\/\1\s*>/gi, "*$2*");
   text = text.replace(/<[^>]+>/g, "");
+  text = decodeHtmlEntities(text);
 
-  // Decode entities
-  text = text
-    .replace(/&amp;/g, "&")
-    .replace(/&lt;/g, "<")
-    .replace(/&gt;/g, ">")
-    .replace(/&quot;/g, '"')
-    .replace(/&#39;/g, "'")
-    .replace(/&nbsp;/g, " ");
-
-  // Clean up whitespace
-  text = text.replace(/\n{3,}/g, "\n\n").trim();
-
-  return text;
+  return text.replace(/\n{3,}/g, "\n\n").trim();
 }
 
-/**
- * Generate Markdown from EPUB chapters
- */
 function generateEpubMarkdown(
   chapters: ChapterContent[],
   title?: string,
@@ -222,8 +225,7 @@ function generateEpubMarkdown(
     parts.push("---\n");
   }
 
-  for (let i = 0; i < chapters.length; i++) {
-    const chapter = chapters[i]!;
+  for (const chapter of chapters) {
     parts.push(`## ${chapter.title}\n`);
     parts.push(chapter.content);
     parts.push("\n");
@@ -232,9 +234,6 @@ function generateEpubMarkdown(
   return parts.join("\n");
 }
 
-/**
- * EPUB converter implementation
- */
 export const epubConverter = {
   name: "epub",
   extensions: ["epub"],
