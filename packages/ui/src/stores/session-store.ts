@@ -7,6 +7,8 @@
 import { create } from "zustand";
 import {
   canTransitionSessionPhase,
+  isSessionPhaseActive,
+  isSessionPhaseTerminal,
   type ProcessingPlan,
   type ProcessingResults,
   type AnalyzedFile,
@@ -191,6 +193,10 @@ export const useSessionStore = create<SessionState>((set, get) => ({
 
 export const useSessionPhase = () => useSessionStore((state) => state.phase);
 export const useSessionGeneration = () => useSessionStore((state) => state.sessionGeneration);
+export const useIsSessionActive = () =>
+  useSessionStore((state) => isSessionPhaseActive(state.phase));
+export const useIsSessionTerminal = () =>
+  useSessionStore((state) => isSessionPhaseTerminal(state.phase));
 export const useInput = () => useSessionStore((state) => state.input);
 export const usePlan = () => useSessionStore((state) => state.plan);
 export const useResults = () => useSessionStore((state) => state.results);

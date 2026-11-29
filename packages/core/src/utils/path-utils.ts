@@ -186,15 +186,14 @@ export function sanitizeOutputFilename(
   let extension = hasExtension ? cleaned.slice(lastDotIndex) : "";
 
   // Sanitize base name and extension separately
+  const edgeTrimRegex = new RegExp(`^[\\s.${escapeRegex(safeSep)}]+|[\\s.${escapeRegex(safeSep)}]+$`, "g");
+  const sepRegex = new RegExp(`[${escapeRegex(safeSep)}]+`, "g");
+
   baseName = baseName
     .replace(FORBIDDEN_FILENAME_CHARS_GLOBAL_RE, safeSep)
     .replace(/\s+/g, safeSep)
-    .replace(/^[\s.]+|[\s.]+$/g, "");
-
-  const sepRegex = new RegExp(`[${escapeRegex(safeSep)}]+`, "g");
-  baseName = baseName.replace(sepRegex, safeSep);
-  baseName = baseName.replace(new RegExp(`^[${escapeRegex(safeSep)}]+`), "");
-  baseName = baseName.replace(new RegExp(`[${escapeRegex(safeSep)}]+$`), "");
+    .replace(sepRegex, safeSep)
+    .replace(edgeTrimRegex, "");
 
   if (extension) {
     const extBody = extension

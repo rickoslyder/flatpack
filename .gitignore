@@ -40,5 +40,10 @@ packages/desktop/src-tauri/target/
 # Turbo
 .turbo/
 
+# Formal verification build/runtime outputs
+formal/lean/.lake/
+formal/tla/states/
+states/
+
 # Misc
 *.tgz

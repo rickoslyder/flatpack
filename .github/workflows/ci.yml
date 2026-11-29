@@ -1,0 +1,100 @@
+name: CI
+
+on:
+  push:
+    branches: [main, master, "hardening/**"]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  build-test-ratchets:
+    name: Build, Typecheck, Test & Ratchets
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: 9
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Typecheck
+        run: pnpm typecheck
+
+      - name: Build
+        run: pnpm build
+
+      - name: Run unit, characterization & chaos tests
+        run: pnpm test
+
+      - name: Run architecture ratchet self-tests
+        run: node --test scripts/check_architecture_ratchets.test.mjs
+
+      - name: Check Lean table export drift
+        run: node scripts/export_state_tables.mjs --check
+
+      - name: Run architecture ratchets (AST & lexical)
+        run: node scripts/check_architecture_ratchets.mjs --skip-external
+
+  formal-lean:
+    name: Lean 4.16.0 Formal Proofs & AxiomAudit
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Verify Lean table export matches live canonical tables
+        run: node scripts/export_state_tables.mjs --check
+
+      - name: Install elan & Lean 4.16.0
+        run: |
+          if [ ! -x "$HOME/.elan/bin/lake" ]; then
+            curl -sSf https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh | sh -s -- -y --default-toolchain leanprover/lean4:v4.16.0
+          fi
+          echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
+
+      - name: Build Lean proofs & run AxiomAudit
+        working-directory: formal/lean
+        run: |
+          lake build
+          lake env lean AxiomAudit.lean
+
+  formal-tla:
+    name: TLA+ Model Checking (TLC v1.7.4)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Java 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+
+      - name: Download and verify pinned TLA+ v1.7.4 JAR
+        run: |
+          mkdir -p "$HOME/.local/share/tla"
+          curl -fsSL -o "$HOME/.local/share/tla/tla2tools-v1.7.4.jar" \
+            "https://github.com/tlaplus/tlaplus/releases/download/v1.7.4/tla2tools.jar"
+          echo "936a262061c914694dfd669a543be24573c45d5aa0ff20a8b96b23d01e050e88  $HOME/.local/share/tla/tla2tools-v1.7.4.jar" | sha256sum -c -
+
+      - name: Run TLC v1.7.4 verification matrix (Fixed 0-dead + Buggy rc=12)
+        run: python3 scripts/run_tla.py

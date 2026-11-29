@@ -18,6 +18,8 @@ export {
   useSessionStore,
   useSessionPhase,
   useSessionGeneration,
+  useIsSessionActive,
+  useIsSessionTerminal,
   useInput,
   usePlan,
   useResults,
